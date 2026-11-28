@@ -523,7 +523,8 @@ def _create_sqlite_engine(is_debug: bool):
             cursor.execute("PRAGMA journal_mode=WAL;")
             cursor.execute("PRAGMA busy_timeout = 30000;")
             cursor.execute("PRAGMA synchronous = NORMAL;")
-            cursor.execute("PRAGMA cache_size = -4000;")
+            cursor.execute("PRAGMA cache_size = -32000;")
+            cursor.execute("PRAGMA temp_store = MEMORY;")
         except Exception as e:
             logger.error(f"Failed to set PRAGMA for SQLite: {e}")
         finally:
@@ -561,7 +562,16 @@ if not DISABLE_DATABASE:
             DB_NAME = os.getenv("DB_NAME", "postgres")
             db_url = f"postgresql+asyncpg://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
-        db_engine = create_async_engine(db_url, echo=is_debug, connect_args=connect_args)
+        _pg_pool_size = max(1, int(os.getenv("DB_POOL_SIZE", "20")))
+        _pg_max_overflow = max(0, int(os.getenv("DB_MAX_OVERFLOW", "30")))
+        db_engine = create_async_engine(
+            db_url,
+            echo=is_debug,
+            connect_args=connect_args,
+            pool_pre_ping=True,
+            pool_size=_pg_pool_size,
+            max_overflow=_pg_max_overflow,
+        )
 
     elif DB_TYPE == "mysql":
         # TiDB 兼容（MySQL 协议）
@@ -585,11 +595,15 @@ if not DISABLE_DATABASE:
             db_url = f"mysql+asyncmy://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
 
         # pool_pre_ping：云平台上空闲连接容易被断开；开启可减少偶发断连
+        _mysql_pool_size = max(1, int(os.getenv("DB_POOL_SIZE", "20")))
+        _mysql_max_overflow = max(0, int(os.getenv("DB_MAX_OVERFLOW", "30")))
         db_engine = create_async_engine(
             db_url,
             echo=is_debug,
             connect_args=connect_args,
             pool_pre_ping=True,
+            pool_size=_mysql_pool_size,
+            max_overflow=_mysql_max_overflow,
         )
 
     elif DB_TYPE == "sqlite":

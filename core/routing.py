@@ -5,7 +5,8 @@ Provider 匹配与调度模块
 """
 
 import random
-from typing import Dict, List, Optional, Any, TYPE_CHECKING
+from functools import lru_cache
+from typing import Dict, List, Optional, Any, Set, TYPE_CHECKING
 
 from fastapi import HTTPException
 
@@ -66,13 +67,19 @@ def _get_pool_sharing_model_name(
     return None
 
 
-def _append_provider_rule(provider_rules: List[str], provider_name: str, model_name: str) -> None:
+def _append_provider_rule(
+    provider_rules: List[str],
+    provider_name: str,
+    model_name: str,
+    seen: Optional[Set[str]] = None,
+) -> None:
     """追加 provider/model 规则，并避免 all 分支和共享分支产生重复项。"""
-    # 修改原因：all 规则会枚举带前缀模型，pool_sharing 也会计算同一条规则。
-    # 修改方式：集中去重后再追加。
-    # 目的：保证后续权重调度不会因为重复规则改变候选池比例。
     rule = provider_name + "/" + model_name
-    if rule not in provider_rules:
+    if seen is not None:
+        if rule not in seen:
+            seen.add(rule)
+            provider_rules.append(rule)
+    elif rule not in provider_rules:
         provider_rules.append(rule)
 
 
@@ -81,6 +88,7 @@ def _append_literal_model_rules(
     model_name: str,
     config: Dict[str, Any],
     request_model: str,
+    seen: Optional[Set[str]] = None,
 ) -> None:
     """Append providers exposing a public model ID that contains a slash."""
     for provider in config["providers"]:
@@ -88,11 +96,11 @@ def _append_literal_model_rules(
             continue
         model_dict = get_model_dict(provider)
         if model_name in model_dict:
-            _append_provider_rule(provider_rules, provider["provider"], model_name)
+            _append_provider_rule(provider_rules, provider["provider"], model_name, seen)
         else:
             pool_model = _get_pool_sharing_model_name(provider, request_model, model_dict)
             if model_name == request_model and pool_model:
-                _append_provider_rule(provider_rules, provider["provider"], pool_model)
+                _append_provider_rule(provider_rules, provider["provider"], pool_model, seen)
 
 
 def _is_virtual_model_authorized(request_model: str, config: Dict[str, Any], api_index: int) -> bool:
@@ -226,6 +234,34 @@ def _normalize_wrr_weights(weights: Dict[str, int]) -> Dict[str, int]:
     return weights
 
 
+@lru_cache(maxsize=256)
+def _weighted_round_robin_cached(weight_items: tuple[tuple[str, int], ...]) -> tuple[str, ...]:
+    weights = _normalize_wrr_weights(dict(weight_items))
+    provider_names = list(weights.keys())
+    current_weights = {name: 0 for name in provider_names}
+    num_selections = total_weight = sum(weights.values())
+    weighted_provider_list: List[str] = []
+
+    for _ in range(num_selections):
+        max_ratio = -1.0
+        selected_letter = None
+
+        for name in provider_names:
+            w = weights[name]
+            cw = current_weights[name] + w
+            current_weights[name] = cw
+            ratio = cw / w
+
+            if ratio > max_ratio:
+                max_ratio = ratio
+                selected_letter = name
+
+        weighted_provider_list.append(selected_letter)
+        current_weights[selected_letter] -= total_weight
+
+    return tuple(weighted_provider_list)
+
+
 def weighted_round_robin(weights: Dict[str, int]) -> List[str]:
     """
     加权轮询调度算法
@@ -236,28 +272,9 @@ def weighted_round_robin(weights: Dict[str, int]) -> List[str]:
     Returns:
         按加权轮询顺序排列的 provider 名称列表
     """
-    weights = _normalize_wrr_weights(weights)
-    provider_names = list(weights.keys())
-    current_weights = {name: 0 for name in provider_names}
-    num_selections = total_weight = sum(weights.values())
-    weighted_provider_list = []
-
-    for _ in range(num_selections):
-        max_ratio = -1
-        selected_letter = None
-
-        for name in provider_names:
-            current_weights[name] += weights[name]
-            ratio = current_weights[name] / weights[name]
-
-            if ratio > max_ratio:
-                max_ratio = ratio
-                selected_letter = name
-
-        weighted_provider_list.append(selected_letter)
-        current_weights[selected_letter] -= total_weight
-
-    return weighted_provider_list
+    if not weights:
+        return []
+    return list(_weighted_round_robin_cached(tuple(weights.items())))
 
 
 def lottery_scheduling(weights: Dict[str, int]) -> List[str]:
@@ -303,38 +320,47 @@ async def get_provider_rules(
         provider 规则列表，格式为 ["provider/model", ...]
     """
     provider_rules = []
+    seen_rules: Set[str] = set()
     
     if model_rule == "all":
         # 如模型名为 all，则返回所有模型
+        is_wildcard_req = request_model.endswith("*")
+        wildcard_prefix = request_model.rstrip("*") if is_wildcard_req else ""
         for provider in config["providers"]:
             # 跳过禁用的渠道
             if provider.get("enabled") is False:
                 continue
             model_dict = get_model_dict(provider)
-            # 识别被重定向的上游原名
+            # 快路径：普通精确模型请求无需把渠道内所有无关模型都加入候选规则列表
+            if not is_wildcard_req:
+                prefix = provider.get('model_prefix', '').strip()
+                if request_model in model_dict and request_model != "*":
+                    if not prefix or request_model.startswith(prefix):
+                        _append_provider_rule(provider_rules, provider["provider"], request_model, seen_rules)
+                pool_model = _get_pool_sharing_model_name(provider, request_model, model_dict)
+                if pool_model:
+                    _append_provider_rule(provider_rules, provider["provider"], pool_model, seen_rules)
+                continue
+
+            # 通配请求（如 gpt-4*）保留全模型枚举过滤
             upstream_candidates = {v for k, v in model_dict.items() if v != k}
-            # 如果渠道配置了 model_prefix，只返回带前缀的模型名
             prefix = provider.get('model_prefix', '').strip()
             for model in model_dict.keys():
-                # 跳过通配符标记，"*" 渠道不能在 all 模式下枚举
                 if model == "*":
                     continue
-                # 过滤掉被重定向的上游原名（但若调用方显式请求的就是该模型名则放行）
                 if model in upstream_candidates and model != request_model:
                     continue
-                # 如果有前缀，只返回带前缀的模型名
                 if prefix and not model.startswith(prefix):
                     continue
-                _append_provider_rule(provider_rules, provider["provider"], model)
-            pool_model = _get_pool_sharing_model_name(provider, request_model, model_dict)
-            if pool_model:
-                _append_provider_rule(provider_rules, provider["provider"], pool_model)
+                if wildcard_prefix and not model.startswith(wildcard_prefix):
+                    continue
+                _append_provider_rule(provider_rules, provider["provider"], model, seen_rules)
 
     elif "/" in model_rule:
         if model_rule.startswith("<") and model_rule.endswith(">"):
             model_rule = model_rule[1:-1]
             # 处理带斜杠的模型名
-            _append_literal_model_rules(provider_rules, model_rule, config, request_model)
+            _append_literal_model_rules(provider_rules, model_rule, config, request_model, seen_rules)
         else:
             provider_name, model_name_split = model_rule.split("/", 1)
             is_local_provider = is_local_api_key(provider_name) and provider_name in app.state.api_list
@@ -343,14 +369,14 @@ async def get_provider_rules(
                 for provider in config["providers"]
             )
             if not is_local_provider and not is_configured_provider:
-                _append_literal_model_rules(provider_rules, model_rule, config, request_model)
+                _append_literal_model_rules(provider_rules, model_rule, config, request_model, seen_rules)
                 return provider_rules
 
             models_list = []
             matched_provider = None
 
             # api_keys 中 api 为本地 Key 时，表示继承 api_keys，将 api_keys 中的 api key 当作渠道
-            if is_local_api_key(provider_name) and provider_name in app.state.api_list:
+            if is_local_provider:
                 if app.state.models_list.get(provider_name):
                     models_list = app.state.models_list[provider_name]
                 else:
@@ -360,71 +386,60 @@ async def get_provider_rules(
                     # 跳过禁用的渠道
                     if provider.get("enabled") is False:
                         continue
-                    model_dict = get_model_dict(provider)
                     if provider['provider'] == provider_name:
+                        model_dict = get_model_dict(provider)
                         models_list.extend(list(model_dict.keys()))
                         matched_provider = provider
 
             pool_model = None
             if matched_provider is not None:
-                # 修改原因：provider/* 和 provider/model 两类显式规则也需要支持共享路由池。
-                # 修改方式：只在 pool_sharing=True 且 request_model 为无前缀名时，计算 prefix+request_model。
-                # 目的：避免该能力只在 all 规则下生效，保持不同模型规则行为一致。
                 pool_model = _get_pool_sharing_model_name(
                     matched_provider,
                     request_model,
                     get_model_dict(matched_provider)
                 )
 
-            # If the provider name is also the public model namespace (for
-            # example provider="vendor", model_prefix="vendor/"), prefer the
-            # complete public model ID when it is explicitly requested.
             if (
                 matched_provider is not None
                 and model_rule == request_model
                 and model_rule in models_list
             ):
-                _append_provider_rule(provider_rules, provider_name, model_rule)
+                _append_provider_rule(provider_rules, provider_name, model_rule, seen_rules)
 
             # api_keys 中 model 为 provider_name/* 时，表示所有模型都匹配
             if model_name_split == "*":
-                # 渠道配置了 model: ["*"] 时，接受任意模型名透传
-                # 但如果请求模型名本身以 * 结尾（如 gpt-4*），优先走下方的前缀展开逻辑
                 if "*" in models_list and not request_model.endswith("*"):
-                    _append_provider_rule(provider_rules, provider_name, request_model)
+                    _append_provider_rule(provider_rules, provider_name, request_model, seen_rules)
                 elif request_model in models_list:
-                    _append_provider_rule(provider_rules, provider_name, request_model)
+                    _append_provider_rule(provider_rules, provider_name, request_model, seen_rules)
                 elif pool_model and pool_model in models_list:
-                    _append_provider_rule(provider_rules, provider_name, pool_model)
+                    _append_provider_rule(provider_rules, provider_name, pool_model, seen_rules)
 
-                # 如果请求模型名： gpt-4* ，则匹配所有以模型名开头且不以 * 结尾的模型
-                for models_list_model in models_list:
-                    if models_list_model == "*":
-                        continue
-                    if request_model.endswith("*") and models_list_model.startswith(request_model.rstrip("*")):
-                        _append_provider_rule(provider_rules, provider_name, models_list_model)
+                if request_model.endswith("*"):
+                    req_prefix = request_model.rstrip("*")
+                    for models_list_model in models_list:
+                        if models_list_model != "*" and models_list_model.startswith(req_prefix):
+                            _append_provider_rule(provider_rules, provider_name, models_list_model, seen_rules)
 
             # api_keys 中 model 为 provider_name/model_name 时，表示模型名完全匹配
             elif model_name_split == request_model \
             or (request_model.endswith("*") and model_name_split.startswith(request_model.rstrip("*"))):
-                # api_keys 中 model 为 provider_name/model_name 时，请求模型名： model_name*
                 if model_name_split in models_list:
-                    _append_provider_rule(provider_rules, provider_name, model_name_split)
+                    _append_provider_rule(provider_rules, provider_name, model_name_split, seen_rules)
                 elif model_name_split == request_model and pool_model:
-                    _append_provider_rule(provider_rules, provider_name, pool_model)
+                    _append_provider_rule(provider_rules, provider_name, pool_model, seen_rules)
 
     else:
         for provider in config["providers"]:
-            # 跳过禁用的渠道
             if provider.get("enabled") is False:
                 continue
             model_dict = get_model_dict(provider)
-            if model_rule in model_dict.keys():
-                _append_provider_rule(provider_rules, provider["provider"], model_rule)
+            if model_rule in model_dict:
+                _append_provider_rule(provider_rules, provider["provider"], model_rule, seen_rules)
             else:
                 pool_model = _get_pool_sharing_model_name(provider, request_model, model_dict)
                 if model_rule == request_model and pool_model:
-                    _append_provider_rule(provider_rules, provider["provider"], pool_model)
+                    _append_provider_rule(provider_rules, provider["provider"], pool_model, seen_rules)
 
     return provider_rules
 
@@ -448,38 +463,45 @@ def get_provider_list(
         provider 配置列表
     """
     provider_list = []
+    if not provider_rules:
+        return provider_list
+
+    # 预先按 provider 名索引渠道，将 O(R * P) 双重循环降为 O(R + P)
+    providers_by_name: Dict[str, List[Dict[str, Any]]] = {}
+    for p in config['providers']:
+        providers_by_name.setdefault(p['provider'], []).append(p)
+    from core.auth import resolve_api_key_index
     
     for item in provider_rules:
-        provider_name = item.split("/")[0]
-        if is_local_api_key(provider_name) and provider_name in app.state.api_list:
-            # 加载本地聚合器 Key 的分组
-            try:
-                local_index = app.state.api_list.index(provider_name)
+        if "/" not in item:
+            continue
+        provider_name, model_name_split = item.split("/", 1)
+        if is_local_api_key(provider_name):
+            local_index = resolve_api_key_index(app, provider_name)
+            if local_index is not None:
                 local_groups = safe_get(app.state.api_keys_db, local_index, "groups", default=["default"])
-            except ValueError:
-                local_groups = ["default"]
-            if isinstance(local_groups, str):
-                local_groups = [local_groups] if local_groups else ["default"]
-            if not isinstance(local_groups, list) or not local_groups:
-                local_groups = ["default"]
+                if isinstance(local_groups, str):
+                    local_groups = [local_groups] if local_groups else ["default"]
+                if not isinstance(local_groups, list) or not local_groups:
+                    local_groups = ["default"]
 
-            provider_list.append({
-                "provider": provider_name,
-                "base_url": "http://127.0.0.1:8000/v1/chat/completions",
-                "model": [{request_model: request_model}],
-                "tools": True,
-                "_model_dict_cache": {request_model: request_model},
-                "groups": local_groups,
-            })
-        else:
-            for provider in config['providers']:
-                model_dict = get_model_dict(provider)
-                if not model_dict:
-                    continue
-                model_name_split = "/".join(item.split("/")[1:])
-                is_wildcard_channel = "*" in model_dict
+                provider_list.append({
+                    "provider": provider_name,
+                    "base_url": "http://127.0.0.1:8000/v1/chat/completions",
+                    "model": [{request_model: request_model}],
+                    "tools": True,
+                    "_model_dict_cache": {request_model: request_model},
+                    "groups": local_groups,
+                })
+                continue
 
-                if "/" in item and provider['provider'] == provider_name and (model_name_split in model_dict.keys() or is_wildcard_channel):
+        for provider in providers_by_name.get(provider_name, ()):
+            model_dict = get_model_dict(provider)
+            if not model_dict:
+                continue
+            is_wildcard_channel = "*" in model_dict
+
+            if model_name_split in model_dict or is_wildcard_channel:
                     # 通配符渠道：为未在 model_dict 中列出的模型名构建透传映射
                     if is_wildcard_channel and model_name_split not in model_dict:
                         # 构建临时 model_dict 副本，注入当前请求模型的映射
@@ -788,11 +810,12 @@ async def get_right_order_providers(
 
             if channel_weights:
                 weighted_provider_name_list = weighted_round_robin(channel_weights)
+                by_name: Dict[str, List[Dict[str, Any]]] = {}
+                for provider in ordered_group:
+                    by_name.setdefault(provider['provider'], []).append(provider)
                 new_matching_providers = []
                 for provider_name in weighted_provider_name_list:
-                    for provider in ordered_group:
-                        if provider['provider'] == provider_name:
-                            new_matching_providers.append(provider)
+                    new_matching_providers.extend(by_name.get(provider_name, ()))
                 # 将没有权重的渠道追加到末尾
                 for provider in ordered_group:
                     if provider['provider'] not in channel_weights:

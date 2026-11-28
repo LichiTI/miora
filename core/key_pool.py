@@ -104,6 +104,14 @@ def save_all_auto_disabled():
 _save_all_auto_disabled = save_all_auto_disabled
 
 
+async def _persist_auto_disabled_async() -> None:
+    """异步持久化自动禁用快照；若测试 monkeypatch 了 _save_all_auto_disabled 则保持同步调用。"""
+    if _save_all_auto_disabled is save_all_auto_disabled:
+        await asyncio.to_thread(_save_all_auto_disabled)
+    else:
+        _save_all_auto_disabled()
+
+
 def load_auto_disabled_snapshot() -> dict:
     """从文件加载运行时自动禁用快照。返回 {provider_name: {key: {...}}}"""
     try:
@@ -262,14 +270,14 @@ class ThreadSafeCircularList:
             f"[auto_disable] Key {item} disabled for provider {self.provider_name}, "
             f"duration={'permanent' if duration == 0 else f'{duration}s'}, reason: {reason}"
         )
-        _save_all_auto_disabled()
+        await _persist_auto_disabled_async()
 
     async def clear_auto_disabled(self, item: str):
         """手动恢复一个被自动禁用的 Key，清除冷却和元数据。"""
         async with self.lock:
             self.cooling_until[item] = 0.0
             self.auto_disabled_info.pop(item, None)
-        _save_all_auto_disabled()
+        await _persist_auto_disabled_async()
 
     async def get_auto_disabled_keys(self) -> list:
         """返回当前被自动禁用的 Key 列表及其剩余时间。
@@ -349,24 +357,82 @@ class ThreadSafeCircularList:
             rate_limit = self.rate_limits.get("default", [(999999, 60)])  #默认限制
             matched_default = True
 
-        # 检查所有速率限制条件（limit_period > 0 为请求次数窗口；-1000000 < limit_period < -1 为总 Token 窗口；limit_period < -1000000 为输出 Token 窗口）
+        # 先清理过期的请求/Token 窗口记录（含 is_check 路径，避免被限流的 key 堆积过期元素导致每次检查重复全量扫描）
         token_reqs_map = self.token_requests
         out_token_reqs_map = self.output_token_requests
 
+        pos_periods = [period for _, period in rate_limit if period > 0]
+        if pos_periods:
+            max_period = max(pos_periods)
+            cutoff = now - max_period
+            if matched_default:
+                item_reqs = self.requests.get(item)
+                if item_reqs:
+                    for mk_reqs in item_reqs.values():
+                        while mk_reqs and mk_reqs[0] <= cutoff:
+                            mk_reqs.popleft()
+            else:
+                model_requests = self.requests[item][model_key]
+                while model_requests and model_requests[0] <= cutoff:
+                    model_requests.popleft()
+
+        neg_periods = [(-period - 1000000 if period < -1000000 else -period) for _, period in rate_limit if period < -1]
+        if neg_periods:
+            max_tok_period = max(neg_periods)
+            tok_cutoff = now - max_tok_period
+            if matched_default:
+                item_treqs = token_reqs_map.get(item)
+                if item_treqs:
+                    for mk_treqs in item_treqs.values():
+                        while mk_treqs and mk_treqs[0][0] <= tok_cutoff:
+                            mk_treqs.popleft()
+                item_otreqs = out_token_reqs_map.get(item)
+                if item_otreqs:
+                    for mk_treqs in item_otreqs.values():
+                        while mk_treqs and mk_treqs[0][0] <= tok_cutoff:
+                            mk_treqs.popleft()
+            else:
+                model_tok_requests = token_reqs_map[item][model_key]
+                while model_tok_requests and model_tok_requests[0][0] <= tok_cutoff:
+                    model_tok_requests.popleft()
+                model_out_tok_requests = out_token_reqs_map[item][model_key]
+                while model_out_tok_requests and model_out_tok_requests[0][0] <= tok_cutoff:
+                    model_out_tok_requests.popleft()
+
+        def _sum_tokens_in_deque(dq, cutoff_ts: float) -> int:
+            if not dq or dq[-1][0] <= cutoff_ts:
+                return 0
+            total = 0
+            for ts, tok in reversed(dq):
+                if ts <= cutoff_ts:
+                    break
+                total += tok
+            return total
+
+        def _count_reqs_in_deque(dq, cutoff_ts: float) -> int:
+            if not dq or dq[-1] <= cutoff_ts:
+                return 0
+            if dq[0] > cutoff_ts:
+                return len(dq)
+            cnt = 0
+            for ts in reversed(dq):
+                if ts <= cutoff_ts:
+                    break
+                cnt += 1
+            return cnt
+
+        # 检查所有速率限制条件（limit_period > 0 为请求次数窗口；-1000000 < limit_period < -1 为总 Token 窗口；limit_period < -1000000 为输出 Token 窗口）
         for limit_count, limit_period in rate_limit:
             if limit_period == -1:
                 continue
             if limit_period < -1000000:
                 win_sec = -limit_period - 1000000
+                cutoff_ts = now - win_sec
                 if matched_default:
-                    recent_out_tokens = sum(
-                        tok for mk_treqs in out_token_reqs_map[item].values()
-                        for ts, tok in mk_treqs if ts > now - win_sec
-                    )
+                    item_otreqs = out_token_reqs_map.get(item)
+                    recent_out_tokens = sum(_sum_tokens_in_deque(mk_treqs, cutoff_ts) for mk_treqs in item_otreqs.values()) if item_otreqs else 0
                 else:
-                    recent_out_tokens = sum(
-                        tok for ts, tok in out_token_reqs_map[item][model_key] if ts > now - win_sec
-                    )
+                    recent_out_tokens = _sum_tokens_in_deque(out_token_reqs_map[item][model_key], cutoff_ts)
                 if recent_out_tokens >= limit_count:
                     if not is_check:
                         logger.warning(
@@ -377,15 +443,12 @@ class ThreadSafeCircularList:
                 continue
             if limit_period < -1:
                 win_sec = -limit_period
+                cutoff_ts = now - win_sec
                 if matched_default:
-                    recent_tokens = sum(
-                        tok for mk_treqs in token_reqs_map[item].values()
-                        for ts, tok in mk_treqs if ts > now - win_sec
-                    )
+                    item_treqs = token_reqs_map.get(item)
+                    recent_tokens = sum(_sum_tokens_in_deque(mk_treqs, cutoff_ts) for mk_treqs in item_treqs.values()) if item_treqs else 0
                 else:
-                    recent_tokens = sum(
-                        tok for ts, tok in token_reqs_map[item][model_key] if ts > now - win_sec
-                    )
+                    recent_tokens = _sum_tokens_in_deque(token_reqs_map[item][model_key], cutoff_ts)
                 if recent_tokens >= limit_count:
                     if not is_check:
                         logger.warning(
@@ -395,39 +458,18 @@ class ThreadSafeCircularList:
                     return True
                 continue
 
+            cutoff_ts = now - limit_period
             if matched_default:
                 # default 规则：跨所有模型汇总计数，作为该 key 的总量限制
-                recent_requests = sum(
-                    1 for mk_reqs in self.requests[item].values()
-                    for req in mk_reqs if req > now - limit_period
-                )
+                item_reqs = self.requests.get(item)
+                recent_requests = sum(_count_reqs_in_deque(mk_reqs, cutoff_ts) for mk_reqs in item_reqs.values()) if item_reqs else 0
             else:
                 # 模型特定规则：仅计算该模型的请求数
-                recent_requests = sum(1 for req in self.requests[item][model_key] if req > now - limit_period)
+                recent_requests = _count_reqs_in_deque(self.requests[item][model_key], cutoff_ts)
             if recent_requests >= limit_count:
                 if not is_check:
                     logger.warning(f"API key {item}: model: {model_key} has been rate limited ({limit_count}/{limit_period} seconds)")
                 return True
-
-        # 清理太旧的请求记录
-        pos_periods = [period for _, period in rate_limit if period > 0]
-        if pos_periods:
-            max_period = max(pos_periods)
-            model_requests = self.requests[item][model_key]
-            cutoff = now - max_period
-            while model_requests and model_requests[0] <= cutoff:
-                model_requests.popleft()
-
-        neg_periods = [(-period - 1000000 if period < -1000000 else -period) for _, period in rate_limit if period < -1]
-        if neg_periods:
-            max_tok_period = max(neg_periods)
-            tok_cutoff = now - max_tok_period
-            model_tok_requests = token_reqs_map[item][model_key]
-            while model_tok_requests and model_tok_requests[0][0] <= tok_cutoff:
-                model_tok_requests.popleft()
-            model_out_tok_requests = out_token_reqs_map[item][model_key]
-            while model_out_tok_requests and model_out_tok_requests[0][0] <= tok_cutoff:
-                model_out_tok_requests.popleft()
 
         # 记录新的请求
         if not is_check:
@@ -495,11 +537,13 @@ class ThreadSafeCircularList:
                     checked += 1
                     if not await self.is_rate_limited(cand_item, model):
                         return cand_item
-                    await asyncio.sleep(0)
+                    if checked % 16 == 0:
+                        await asyncio.sleep(0)
                 logger.warning("All API keys are rate limited!")
                 raise HTTPException(status_code=429, detail="Too many requests")
 
             start_index = self.index
+            scanned = 0
             while True:
                 item = self.items[self.index]
                 self.index = (self.index + 1) % len(self.items)
@@ -518,9 +562,10 @@ class ThreadSafeCircularList:
 
                 # 修改原因：遍历全部 key 时不释放事件循环会在高并发下造成级联阻塞 30 秒以上，
                 # 触发 watchdog 写 thread dump 后 PM2 重启。
-                # 修改方式：每次限流 key 判定后显式让出事件循环。
-                # 目的：避免持锁遍历导致的级联阻塞和进程重启。
-                await asyncio.sleep(0)
+                # 修改方式：每 16 个限流 key 判定后让出一次事件循环，兼顾防饥饿与低调度开销。
+                scanned += 1
+                if scanned % 16 == 0:
+                    await asyncio.sleep(0)
 
                 # 如果已经检查了所有的 API key 都被限制
                 if self.index == start_index:
@@ -572,17 +617,14 @@ class ThreadSafeCircularList:
         async with self.lock:
             items_snapshot = list(self.items)
 
-        for item in items_snapshot:
+        for idx, item in enumerate(items_snapshot, 1):
             # 跳过禁用的 key
             if self.is_key_disabled(item):
                 continue
             if not await self.is_rate_limited(item, model, is_check=True):
                 return False
-            # 修改原因：is_all_rate_limited 同样遍历全部 key 调用 is_rate_limited，
-            # 事件循环在此过程中不释放，与 next() 产生相同的阻塞问题。
-            # 修改方式：每个 key 检查后让出事件循环。
-            # 目的：与 next() 的修复保持一致，避免级联阻塞。
-            await asyncio.sleep(0)
+            if idx % 16 == 0:
+                await asyncio.sleep(0)
 
         # 如果遍历完所有items都被限制，返回True
         return True

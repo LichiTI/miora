@@ -205,6 +205,8 @@ class _Bucket:
     dimensions: Dict[str, str]
     events: deque = field(default_factory=lambda: deque(maxlen=200000))
     amounts: deque = field(default_factory=lambda: deque(maxlen=200000))
+    window_amount_sum: float = 0.0
+    amount_pops: int = 0
     permanent_amount: float = 0.0
     fixed: Dict[float, _FixedValue] = field(default_factory=dict)
     distinct_seen: Dict[str, float] = field(default_factory=dict)
@@ -220,6 +222,16 @@ class DimensionalQuotaCounter:
     def __init__(self, rules: List[DimensionalRule]):
         self.rules = rules
         self._rules = {rule.id: rule for rule in rules}
+        self._max_sliding_period_by_rule: Dict[str, float] = {}
+        for rule in rules:
+            sliding_periods = [limit.period for limit in rule.limits if limit.window == WindowType.SLIDING]
+            if not sliding_periods:
+                continue
+            if rule.aggregate == Aggregate.COUNT:
+                self._max_sliding_period_by_rule[rule.id] = max(sliding_periods)
+            else:
+                finite = [p for p in sliding_periods if not math.isinf(p)]
+                self._max_sliding_period_by_rule[rule.id] = max(finite) if finite else math.inf
         self._buckets: Dict[Tuple[str, str], _Bucket] = {}
         self._ops = 0
         self._snapshot_dirty = False
@@ -239,8 +251,18 @@ class DimensionalQuotaCounter:
         return True
 
     def _bucket_identity(self, rule: DimensionalRule, context: Dict[str, str]) -> Optional[Tuple[str, Dict[str, str]]]:
+        group_by = rule.group_by
+        if not group_by:
+            return "{}", {}
+        if len(group_by) == 1:
+            dim_name = group_by[0].value
+            value = context.get(dim_name, "")
+            if not value:
+                return None
+            if '"' not in value and "\\" not in value and all(ord(c) >= 32 for c in value):
+                return f'{{"{dim_name}":"{value}"}}', {dim_name: value}
         dimensions: Dict[str, str] = {}
-        for dimension in rule.group_by:
+        for dimension in group_by:
             value = context.get(dimension.value, "")
             if not value:
                 return None
@@ -451,7 +473,12 @@ class DimensionalQuotaCounter:
                 if rule.aggregate == Aggregate.COUNT:
                     bucket.events.append(now)
                 else:
+                    if len(bucket.amounts) == 200000:
+                        _, dropped = bucket.amounts.popleft()
+                        bucket.window_amount_sum -= dropped
+                        bucket.amount_pops += 1
                     bucket.amounts.append((now, amount))
+                    bucket.window_amount_sum += amount
                     bucket.permanent_amount += amount
                     if any(math.isinf(item.period) for item in rule.limits):
                         self._snapshot_dirty = True
@@ -484,14 +511,62 @@ class DimensionalQuotaCounter:
         if limit.window == WindowType.FIXED:
             return bucket.fixed.setdefault(limit.period, _FixedValue()).get(now, limit.period)
         if rule.aggregate == Aggregate.COUNT:
+            events = bucket.events
             if math.isinf(limit.period):
-                return len(bucket.events)
+                return len(events)
+            if not events:
+                return 0
+            max_p = self._max_sliding_period_by_rule.get(rule.id, math.inf)
+            if not math.isinf(max_p):
+                max_cutoff = now - max_p
+                while events and events[0] <= max_cutoff:
+                    events.popleft()
+            if not events:
+                return 0
             cutoff = now - limit.period
-            return sum(1 for timestamp in bucket.events if timestamp > cutoff)
+            if events[-1] <= cutoff:
+                return 0
+            if events[0] > cutoff:
+                return len(events)
+            cnt = 0
+            for timestamp in reversed(events):
+                if timestamp <= cutoff:
+                    break
+                cnt += 1
+            return cnt
         if math.isinf(limit.period):
             return bucket.permanent_amount
+        amounts = bucket.amounts
+        if not amounts:
+            return 0.0
+        max_p = self._max_sliding_period_by_rule.get(rule.id, math.inf)
+        if not math.isinf(max_p):
+            max_cutoff = now - max_p
+            popped = 0
+            while amounts and amounts[0][0] <= max_cutoff:
+                _, dropped = amounts.popleft()
+                bucket.window_amount_sum -= dropped
+                popped += 1
+            if not amounts:
+                bucket.window_amount_sum = 0.0
+                bucket.amount_pops = 0
+                return 0.0
+            if popped:
+                bucket.amount_pops += popped
+                if bucket.amount_pops >= 4096:
+                    bucket.amount_pops = 0
+                    bucket.window_amount_sum = sum(a for _, a in amounts)
         cutoff = now - limit.period
-        return sum(amount for timestamp, amount in bucket.amounts if timestamp > cutoff)
+        if amounts[-1][0] <= cutoff:
+            return 0.0
+        if amounts[0][0] > cutoff:
+            return bucket.window_amount_sum
+        total = 0.0
+        for timestamp, amount in reversed(amounts):
+            if timestamp <= cutoff:
+                break
+            total += amount
+        return total
 
     def _distinct_contains(self, bucket: _Bucket, limit: Limit, value: str, now: float) -> bool:
         if limit.window == WindowType.FIXED:
@@ -532,8 +607,19 @@ class DimensionalQuotaCounter:
                 cutoff = now - max_period
                 while bucket.events and bucket.events[0] <= cutoff:
                     bucket.events.popleft()
+                popped = 0
                 while bucket.amounts and bucket.amounts[0][0] <= cutoff:
-                    bucket.amounts.popleft()
+                    _, dropped = bucket.amounts.popleft()
+                    bucket.window_amount_sum -= dropped
+                    popped += 1
+                if not bucket.amounts:
+                    bucket.window_amount_sum = 0.0
+                    bucket.amount_pops = 0
+                elif popped:
+                    bucket.amount_pops += popped
+                    if bucket.amount_pops >= 4096:
+                        bucket.amount_pops = 0
+                        bucket.window_amount_sum = sum(a for _, a in bucket.amounts)
                 bucket.distinct_seen = {value: seen_at for value, seen_at in bucket.distinct_seen.items() if seen_at > cutoff}
                 active_fixed = any(window.get(now, period) > 0 for period, window in bucket.fixed.items())
                 active_distinct = any(window.count(now, period) > 0 for period, window in bucket.distinct_fixed.items())

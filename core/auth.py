@@ -77,6 +77,9 @@ def select_admin_api_key(conf_or_keys: object) -> Optional[str]:
     return keys[0] if keys else None
 
 
+_DEFAULT_UNLIMITED_RATE = [(999999, 60)]
+
+
 async def rate_limit_dependency(request: Request):
     """
     全局速率限制依赖
@@ -85,7 +88,9 @@ async def rate_limit_dependency(request: Request):
     """
     app = request.app
     global_limit = getattr(app.state, "global_rate_limit", None)
-    if global_limit and await rate_limiter.is_rate_limited("global", global_limit):
+    if not global_limit or global_limit == _DEFAULT_UNLIMITED_RATE:
+        return
+    if await rate_limiter.is_rate_limited("global", global_limit):
         raise HTTPException(status_code=429, detail="Too many requests")
 
 
@@ -114,6 +119,38 @@ def _resolve_admin_api_index(app, *, prefer_enabled: bool = True) -> Optional[in
     return fallback_index
 
 
+def resolve_api_key_index(app, token: Optional[str]) -> Optional[int]:
+    """O(1) 查找 token 在 app.state.api_list 中的下标，列表变更或原地修改时自动重建缓存。"""
+    if not token or app is None:
+        return None
+    state = getattr(app, "state", None)
+    if state is None:
+        return None
+    api_list = getattr(state, "api_list", None)
+    if not isinstance(api_list, list) or not api_list:
+        return None
+
+    cached = getattr(state, "_api_list_index_cache", None)
+    list_len = len(api_list)
+    if cached is None or cached[0] is not api_list or cached[1] != list_len:
+        index_map = {k: i for i, k in enumerate(api_list)}
+        cached = (api_list, list_len, index_map)
+        setattr(state, "_api_list_index_cache", cached)
+    else:
+        index_map = cached[2]
+
+    idx = index_map.get(token)
+    if idx is not None and 0 <= idx < list_len and api_list[idx] == token:
+        return idx
+
+    # 防御原地替换元素的测试场景：若缓存未命中或位置失配，做一次兜底校验并同步缓存
+    if idx is not None:
+        index_map = {k: i for i, k in enumerate(api_list)}
+        setattr(state, "_api_list_index_cache", (api_list, list_len, index_map))
+        return index_map.get(token)
+    return None
+
+
 def is_api_key_disabled(app, api_index: Optional[int]) -> bool:
     """检查 api_keys 条目是否被管理员禁用。未设置 enabled 字段视为启用。"""
     if api_index is None:
@@ -127,12 +164,32 @@ def is_api_key_disabled(app, api_index: Optional[int]) -> bool:
 
 def check_key_ancestry_access(app, api_index: int, client_ip, *, admin_jwt: bool = False) -> None:
     """Check activation and IP policy without replacing the caller identity."""
+    keys = app.state.api_keys_db
+    entry = keys[api_index]
+
+    # 快路径：无父级继承关系的根 Key 直接检查自身，避免每次请求构造字典与祖先链列表
+    if isinstance(entry, dict) and not entry.get("parent_id") and not entry.get("_ancestor_keys"):
+        if entry.get("enabled", True) is False and not admin_jwt:
+            raise HTTPException(status_code=403, detail="API Key has been disabled")
+        if is_key_ip_blocked(app, api_index, client_ip):
+            raise_ip_blocked()
+        return
+
     from core.key_hierarchy import key_chain
 
-    keys = app.state.api_keys_db
-    config = {"api_keys": keys}
-    indices = {key['api']: index for index, key in enumerate(keys)}
-    for key in key_chain(config, keys[api_index]['api']):
+    state = app.state
+    cached = getattr(state, "_key_ancestry_cache", None)
+    keys_len = len(keys)
+    if cached is None or cached[0] is not keys or cached[1] != keys_len:
+        indices = {key['api']: index for index, key in enumerate(keys) if isinstance(key, dict) and 'api' in key}
+        hierarchy_cfg = {"api_keys": keys}
+        cached = (keys, keys_len, indices, hierarchy_cfg)
+        setattr(state, "_key_ancestry_cache", cached)
+    else:
+        indices = cached[2]
+        hierarchy_cfg = cached[3]
+
+    for key in key_chain(hierarchy_cfg, entry['api']):
         index = indices[key['api']]
         if is_api_key_disabled(app, index) and not admin_jwt:
             raise HTTPException(status_code=403, detail="API Key has been disabled")
@@ -164,17 +221,13 @@ def authenticate_api_key_token(
     from core.jwt_utils import is_admin_jwt
 
     api_list = getattr(app.state, "api_list", [])
-    api_index: Optional[int] = None
+    api_index: Optional[int] = resolve_api_key_index(app, token)
     token_for_stats = token
     byok_real_key: Optional[str] = None
     byok_template_key: Optional[str] = None
 
-    try:
-        api_index = api_list.index(token)
-        if is_byok_api_key(getattr(app.state, "api_keys_db", []), api_index):
-            # BYOK 模板 key 不能直接作为客户端 key 使用，必须走前缀解析。
-            api_index = None
-    except ValueError:
+    if api_index is not None and is_byok_api_key(getattr(app.state, "api_keys_db", []), api_index):
+        # BYOK 模板 key 不能直接作为客户端 key 使用，必须走前缀解析。
         api_index = None
 
     if api_index is None:
@@ -293,15 +346,11 @@ def authenticate_admin_api_key_token(app, token: Optional[str], client_ip: Optio
         raise HTTPException(status_code=403, detail="Invalid or missing credentials")
     api_list = app.state.api_list
 
-    api_index: Optional[int] = None
-    try:
-        from core.byok import is_byok_api_key
+    from core.byok import is_byok_api_key
 
-        api_index = api_list.index(token)
-        if is_byok_api_key(getattr(app.state, "api_keys_db", []), api_index):
-            # BYOK 配置中的 byok-xxx-* 是本地模板身份，不是可直接使用的完整客户端 key。
-            api_index = None
-    except ValueError:
+    api_index: Optional[int] = resolve_api_key_index(app, token)
+    if api_index is not None and is_byok_api_key(getattr(app.state, "api_keys_db", []), api_index):
+        # BYOK 配置中的 byok-xxx-* 是本地模板身份，不是可直接使用的完整客户端 key。
         api_index = None
 
     if api_index is None:

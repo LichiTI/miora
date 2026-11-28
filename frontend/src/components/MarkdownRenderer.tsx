@@ -1,4 +1,4 @@
-import { Children, isValidElement, type ReactNode, useMemo, useState } from 'react';
+import { Children, isValidElement, memo, type ReactNode, useMemo, useState } from 'react';
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -328,11 +328,12 @@ function createMarkdownComponents(tone: MarkdownTone): Components {
   };
 }
 
-export function MarkdownRenderer({ content, className = '', tone = 'default' }: MarkdownRendererProps) {
-  const trimmed = content.trim();
+const MemoizedMarkdownBody = memo(function MemoizedMarkdownBody({
+  content,
+  className,
+  tone,
+}: Required<MarkdownRendererProps>) {
   const components = useMemo(() => createMarkdownComponents(tone), [tone]);
-
-  if (!trimmed) return null;
 
   return (
     <div className={`markdown-body break-words text-left text-[14.5px] leading-relaxed ${TONE_STYLES[tone].root} ${tone === 'inverse' ? '[&_.katex]:text-primary-foreground/90' : ''} [&_.katex-display]:my-3 [&_.katex-display]:overflow-x-auto ${className}`.trim()}>
@@ -346,4 +347,9 @@ export function MarkdownRenderer({ content, className = '', tone = 'default' }: 
       </ReactMarkdown>
     </div>
   );
+});
+
+export function MarkdownRenderer({ content, className = '', tone = 'default' }: MarkdownRendererProps) {
+  if (!content.trim()) return null;
+  return <MemoizedMarkdownBody content={content} className={className} tone={tone} />;
 }

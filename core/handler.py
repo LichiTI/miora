@@ -928,14 +928,26 @@ class ModelRequestHandler:
                         index = grp_end
                     continue
 
-            # 不可用渠道不复制请求体，也不执行渠道入站插件。
-            attempt_request_data = _clone_request_data_for_channel_attempt(request_data)
+            # 仅在确实启用渠道入站插件时深拷贝，多候选但无插件时只做浅拷贝保护顶层字段（如 stream 覆写）
+            provider_enabled_plugins = safe_get(provider, 'preferences', 'enabled_plugins', default=None)
+            attempt_request_data = request_data
             try:
-                from core.plugins.interceptors import apply_channel_inbound_interceptors
-                provider_enabled_plugins = safe_get(provider, 'preferences', 'enabled_plugins', default=None)
-                attempt_request_data = await apply_channel_inbound_interceptors(
-                    attempt_request_data, None, provider, _interceptor_api_key_info, provider_enabled_plugins
-                )
+                from core.plugins.interceptors import get_interceptor_registry
+                _reg = get_interceptor_registry()
+                if _reg._channel_inbound_interceptors and provider_enabled_plugins:
+                    attempt_request_data = _clone_request_data_for_channel_attempt(request_data)
+                    attempt_request_data = await _reg.apply_channel_inbound_interceptors(
+                        attempt_request_data, None, provider, _interceptor_api_key_info, provider_enabled_plugins
+                    )
+                elif _reg._channel_inbound_interceptors and any(
+                    i.enabled and not i.plugin_name for i in _reg._channel_inbound_interceptors.values()
+                ):
+                    attempt_request_data = _clone_request_data_for_channel_attempt(request_data)
+                    attempt_request_data = await _reg.apply_channel_inbound_interceptors(
+                        attempt_request_data, None, provider, _interceptor_api_key_info, provider_enabled_plugins
+                    )
+                elif num_matching_providers > 1 and hasattr(request_data, "model_copy"):
+                    attempt_request_data = request_data.model_copy(deep=False)
             except Exception as _channel_inbound_err:
                 logger.warning(f"Channel inbound interceptors error for provider {provider_name}: {_channel_inbound_err}")
 

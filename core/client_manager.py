@@ -123,11 +123,11 @@ class ClientManager:
                     client_config["event_hooks"] = event_hooks
 
                     # 对主流 HTTPS LLM 上游默认开启 HTTP/2 多路复用（可通过 HTTP2_ENABLED 环境变量全局控制）
-                    if "http2" not in client_config and "transport" not in client_config:
+                    if "http2" not in client_config and "transport" not in client_config and parsed_url.scheme == "https":
                         host_lower = host.lower()
                         if os.getenv("HTTP2_ENABLED") is not None:
                             client_config["http2"] = env_bool("HTTP2_ENABLED", True)
-                        elif parsed_url.scheme == "https" and any(h in host_lower for h in _HTTP2_DEFAULT_HOSTS):
+                        elif any(h in host_lower for h in _HTTP2_DEFAULT_HOSTS):
                             client_config["http2"] = True
 
                     client_config = get_proxy(proxy, client_config)

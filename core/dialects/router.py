@@ -28,6 +28,11 @@ def _flatten_stream_content(sse_chunk: Any) -> Any:
     if not isinstance(sse_chunk, str) or not sse_chunk.startswith("data: "):
         return sse_chunk
 
+    # 快速短路：仅当 chunk 中包含结构化列表形式的 "content": [...] 时才需要反序列化 JSON
+    content_key_idx = sse_chunk.find('"content"')
+    if content_key_idx == -1 or "[" not in sse_chunk[content_key_idx + 9:]:
+        return sse_chunk
+
     data_str = sse_chunk[6:].strip()
     if data_str == "[DONE]":
         return sse_chunk

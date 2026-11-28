@@ -16,6 +16,8 @@ from .log_config import logger
 from .middleware import request_info
 from .utils import safe_get, truncate_for_logging
 from .json_utils import json_loads, json_dumps_text
+from . import stream_errors as _stream_errors_mod
+from .plugins import interceptors as _interceptors_mod
 
 
 async def check_response(response, error_log):
@@ -50,7 +52,7 @@ async def check_response(response, error_log):
         
         try:
             error_json = json_loads(error_str)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, ValueError):
             error_json = error_str
         return {"error": f"{error_log} HTTP Error", "status_code": response.status_code, "details": error_json}
     
@@ -93,7 +95,7 @@ def _save_upstream_response_headers(response, captured_info):
             for key in list(resp_headers.keys()):
                 if str(key).lower() == sensitive_key:
                     del resp_headers[key]
-        captured_info["upstream_response_headers"] = json.dumps(resp_headers, ensure_ascii=False)
+        captured_info["upstream_response_headers"] = json_dumps_text(resp_headers)
     except Exception:
         pass
 
@@ -300,23 +302,16 @@ async def apply_response_path_interceptors(
     key_enabled_plugins: Optional[List[str]] = None,
 ) -> Any:
     """依次应用响应、渠道出站和 Key 出站拦截器。"""
-    from .plugins.interceptors import (
-        apply_response_interceptors,
-        apply_channel_outbound_interceptors,
-        apply_key_outbound_interceptors,
-    )
-
     # Inspect upstream errors before masking/rewriting plugins lose type/code information.
     if is_stream:
-        from core.stream_errors import observe_stream_chunk
         info = request_info.get()
         if info:
-            await observe_stream_chunk(info, response_chunk)
+            await _stream_errors_mod.observe_stream_chunk(info, response_chunk)
 
     # 修改原因：新增出站阶段必须接在既有 response_interceptors 之后，并区分渠道级和 Key 级 enabled_plugins。
     # 修改方式：统一封装响应返回路径，先执行旧响应拦截器，再执行 channel_outbound，最后执行 key_outbound。
     # 目的：保证流式和非流式成功/错误 chunk 都走同一顺序，避免各 fetch 分支遗漏新阶段。
-    response_chunk = await apply_response_interceptors(
+    response_chunk = await _interceptors_mod.apply_response_interceptors(
         response_chunk, engine, model, is_stream=is_stream, enabled_plugins=enabled_plugins
     )
     if isinstance(response_chunk, dict) and "error" in response_chunk:
@@ -324,10 +319,10 @@ async def apply_response_path_interceptors(
         # 修改方式：此处只保留旧 response_interceptors 处理，跳过新增出站阶段；最终错误响应由 handler 收尾时再执行出站阶段。
         # 目的：让错误路径满足“响应拦截器之后、Key Rules 之后、返回客户端前”的阶段顺序。
         return response_chunk
-    response_chunk = await apply_channel_outbound_interceptors(
+    response_chunk = await _interceptors_mod.apply_channel_outbound_interceptors(
         response_chunk, engine, model, provider or {}, is_stream=is_stream, enabled_plugins=enabled_plugins
     )
-    response_chunk = await apply_key_outbound_interceptors(
+    response_chunk = await _interceptors_mod.apply_key_outbound_interceptors(
         response_chunk, engine, model, api_key_info or {}, is_stream=is_stream, enabled_plugins=key_enabled_plugins
     )
     return response_chunk
