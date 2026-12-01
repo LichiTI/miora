@@ -748,6 +748,11 @@ export default function Logs() {
     return t;
   };
 
+  const buildCollapsedPreview = (raw: string): string => {
+    const sample = raw.slice(0, 240).replace(/\s+/g, ' ').trim();
+    return sample.length > 80 ? `${sample.slice(0, 80)}...` : sample;
+  };
+
   const BodyAccordion = ({ title, data, icon, variant }: {
     title: string; data?: string; icon?: import('react').ReactNode; variant: 'request' | 'response';
   }) => {
@@ -755,13 +760,11 @@ export default function Logs() {
     const [showRaw, setShowRaw] = useState(false);
     if (!data) return null;
 
-    const normalized = normalizeBody(data);
-    const canParse = variant === 'request'
+    const previewText = !isOpen ? buildCollapsedPreview(data) : '';
+    const normalized = isOpen ? normalizeBody(data) : '';
+    const canParse = isOpen && (variant === 'request'
       ? normalized.includes('"messages"') || normalized.includes('"contents"')
-      : normalized.includes('data: ') || normalized.includes('data:') || normalized.includes('"choices"') || normalized.includes('"candidates"') || normalized.includes('"message_start"') || normalized.includes('"type":"message"');
-
-    const { formatted } = formatJsonBestEffort(data);
-    const previewText = formatted.length > 80 ? formatted.substring(0, 80) + '...' : formatted;
+      : normalized.includes('data: ') || normalized.includes('data:') || normalized.includes('"choices"') || normalized.includes('"candidates"') || normalized.includes('"message_start"') || normalized.includes('"type":"message"'));
 
     let parsedView: import('react').ReactNode = null;
     if (isOpen && !showRaw && canParse) {
@@ -801,6 +804,8 @@ export default function Logs() {
       }
     }
 
+    const formatted = isOpen && (showRaw || !parsedView) ? formatJsonBestEffort(data).formatted : '';
+
     return (
       <div className="border border-border rounded-lg overflow-hidden">
         <div className="flex items-center gap-2 px-3 py-2 bg-muted/50 cursor-pointer hover:bg-muted transition-colors" onClick={() => setIsOpen(!isOpen)}>
@@ -808,7 +813,7 @@ export default function Logs() {
             {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
           </div>
           <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">{icon}{title}</div>
-          {!isOpen && <div className="flex-1 text-xs font-mono text-muted-foreground/60 truncate ml-2">{previewText.replace(/\n/g, ' ')}</div>}
+          {!isOpen && <div className="flex-1 text-xs font-mono text-muted-foreground/60 truncate ml-2">{previewText}</div>}
           {isOpen && canParse && (
             <button onClick={e => { e.stopPropagation(); setShowRaw(!showRaw); }}
               className="ml-auto text-[10px] px-2 py-0.5 rounded border border-border text-muted-foreground hover:text-foreground hover:bg-muted transition-colors">
@@ -927,8 +932,12 @@ export default function Logs() {
       : 'bg-emerald-500';
 
     return (
-      <div className={`transition-colors ${!log.success ? 'bg-destructive/[0.025]' : ''} ${isExpanded ? 'bg-muted/20' : ''}`}>
+      <div
+        className={`transition-colors ${!log.success ? 'bg-destructive/[0.025]' : ''} ${isExpanded ? 'bg-muted/20' : ''}`}
+        style={!isExpanded ? { contentVisibility: 'auto', containIntrinsicSize: '0 64px' } : undefined}
+      >
         <div className="cursor-pointer hover:bg-muted/45 transition-colors px-3 sm:px-4 py-2.5 sm:py-3" onClick={() => toggleExpand(log.id)}>
+          {/* 第一行：核心信息 */}
           <div className="flex items-center gap-2 sm:gap-3">
             <div className="flex-shrink-0 text-muted-foreground">
               {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
@@ -1103,8 +1112,8 @@ export default function Logs() {
   const JsonAccordion = ({ title, data, icon, defaultOpen = false }: { title: string; data?: string; icon?: import('react').ReactNode; defaultOpen?: boolean }) => {
     const [isOpen, setIsOpen] = useState(defaultOpen);
     if (!data) return null;
-    const { formatted } = formatJsonBestEffort(data);
-    const previewText = formatted.length > 80 ? formatted.substring(0, 80) + '...' : formatted;
+    const previewText = !isOpen ? buildCollapsedPreview(data) : '';
+    const formatted = isOpen ? formatJsonBestEffort(data).formatted : '';
     return (
       <div className="border border-border rounded-lg overflow-hidden">
         <div className="flex items-center gap-2 px-3 py-2 bg-muted/50 cursor-pointer hover:bg-muted transition-colors" onClick={() => setIsOpen(!isOpen)}>
@@ -1112,7 +1121,7 @@ export default function Logs() {
             {isOpen ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
           </div>
           <div className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground">{icon}{title}</div>
-          {!isOpen && <div className="flex-1 text-xs font-mono text-muted-foreground/60 truncate ml-2">{previewText.replace(/\n/g, ' ')}</div>}
+          {!isOpen && <div className="flex-1 text-xs font-mono text-muted-foreground/60 truncate ml-2">{previewText}</div>}
         </div>
         {isOpen && (
           <pre className="bg-background p-3 text-xs font-mono text-foreground overflow-x-auto whitespace-pre-wrap max-h-80 overflow-y-auto border-t border-border">

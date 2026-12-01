@@ -7,6 +7,7 @@
 """
 
 import os
+import sys
 import json
 
 from core.env import env_bool
@@ -56,16 +57,22 @@ request_info = contextvars.ContextVar("request_info", default={})
 # 目的：让中间件鉴权覆盖所有非方言 /v1 端点的同时，不破坏 OAuth 登录回跳。
 _PUBLIC_V1_PATHS = frozenset({"/v1/oauth/callback"})
 MAX_REQUEST_BODY_BYTES = int(os.getenv("MAX_REQUEST_BODY_BYTES", str(64 * 1024 * 1024)))
+_THREAD_OFFLOAD_BYTES = 256 * 1024
 
 
-def get_api_key_from_headers(headers: list) -> Optional[str]:
+def _decode_asgi_headers(headers: list) -> dict[str, str]:
+    return {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in headers}
+
+
+def get_api_key_from_headers(headers: list, headers_dict: Optional[dict[str, str]] = None) -> Optional[str]:
     """
     从 ASGI headers 中提取 API Key：
     - 优先使用 x-api-key
     - 其次解析 Authorization: Bearer <token>
     """
     token = None
-    headers_dict = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in headers}
+    if headers_dict is None:
+        headers_dict = _decode_asgi_headers(headers)
     
     if headers_dict.get("x-api-key"):
         token = headers_dict.get("x-api-key")
@@ -172,9 +179,10 @@ class StatsMiddleware:
         return any(rx.match(path) for rx in self._dialect_path_regexes)
 
     @staticmethod
-    def _get_client_ip(scope: Scope, headers: list) -> str:
+    def _get_client_ip(scope: Scope, headers: list, headers_dict: Optional[dict[str, str]] = None) -> str:
         """获取客户端真实 IP（统一委托 core.ip_blacklist.extract_client_ip）。"""
-        headers_dict = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in headers}
+        if headers_dict is None:
+            headers_dict = _decode_asgi_headers(headers)
         client = scope.get("client")
         return extract_client_ip(headers_dict, client[0] if client else "unknown")
 
@@ -208,7 +216,8 @@ class StatsMiddleware:
         path = scope.get("path", "")
         method = scope.get("method", "GET")
         headers = scope.get("headers", [])
-        client_ip = self._get_client_ip(scope, headers)
+        headers_dict = _decode_asgi_headers(headers)
+        client_ip = self._get_client_ip(scope, headers, headers_dict=headers_dict)
 
         # 获取 app 实例
         app = scope.get("app")
@@ -221,13 +230,14 @@ class StatsMiddleware:
             return
 
         # 数据库压缩期间挂起请求（不返回错误，等压缩完自动放行）
-        try:
-            import main as _main_mod
+        _main_mod = sys.modules.get("main")
+        if _main_mod is not None:
             gate = getattr(_main_mod, "db_ready", None) or getattr(_main_mod, "_db_ready", None)
             if gate is not None and not gate.is_set():
-                await asyncio.wait_for(gate.wait(), timeout=30)
-        except (ImportError, asyncio.TimeoutError):
-            pass
+                try:
+                    await asyncio.wait_for(gate.wait(), timeout=30)
+                except asyncio.TimeoutError:
+                    pass
 
         # OPTIONS 直接放行
         if method == "OPTIONS":
@@ -282,7 +292,7 @@ class StatsMiddleware:
             api_index = None
         else:
             # 标准端点：执行完整认证
-            token = get_api_key_from_headers(headers)
+            token = get_api_key_from_headers(headers, headers_dict=headers_dict)
             if not token:
                 response = openai_error_response("Invalid or missing API Key", 403)
                 await response(scope, receive, send)
@@ -306,11 +316,11 @@ class StatsMiddleware:
                 except Exception:
                     _admin_jwt_ok = False
 
+            from core.auth import resolve_api_key_index
             byok_real_key = None
             byok_template_key = None
-            try:
-                api_list = app.state.api_list
-                api_index = api_list.index(token)
+            api_index = resolve_api_key_index(app, token)
+            if api_index is not None:
                 try:
                     from core.byok import is_byok_api_key
 
@@ -321,8 +331,6 @@ class StatsMiddleware:
                         api_index = None
                 except Exception:
                     pass
-            except ValueError:
-                api_index = None
 
             if api_index is None:
                 byok_result = resolve_byok_token(token, get_byok_prefixes(app))
@@ -459,8 +467,8 @@ class StatsMiddleware:
 
             # 读取请求体（仅 POST + JSON）
             body_bytes = b""
+            body_len = 0
             parsed_body = None
-            headers_dict = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in headers}
             content_type = headers_dict.get("content-type", "")
 
             if method == "POST" and "application/json" in content_type:
@@ -490,15 +498,19 @@ class StatsMiddleware:
                     body_chunks.append(chunk)
                     if not message.get("more_body", False):
                         break
-                body_bytes = b"".join(body_chunks)
+                body_bytes = b"".join(body_chunks) if len(body_chunks) != 1 else body_chunks[0]
+                body_len = len(body_bytes)
                 body_chunks.clear()
                 del message
 
                 if body_bytes:
                     try:
-                        # 使用 asyncio.to_thread 避免大请求体阻塞事件循环
-                        parsed_body = json_loads(body_bytes)
-                    except json.JSONDecodeError:
+                        # 仅对大体积请求体卸载到线程池，普通小请求直接走 orjson 避免线程切换开销
+                        if body_len >= _THREAD_OFFLOAD_BYTES:
+                            parsed_body = await asyncio.to_thread(json_loads, body_bytes)
+                        else:
+                            parsed_body = json_loads(body_bytes)
+                    except (json.JSONDecodeError, ValueError):
                         parsed_body = None
 
             if isinstance(parsed_body, dict):
@@ -525,12 +537,13 @@ class StatsMiddleware:
                               if k not in ("authorization", "x-api-key", "api-key", "x-goog-api-key")}
                 current_info["request_headers"] = json.dumps(safe_headers, ensure_ascii=False)
             
-                # 保存请求体（使用深度截断，保留结构同时限制大小）
-                # 使用 asyncio.to_thread 避免大请求体阻塞事件循环
+                # 保存请求体（仅大体积请求体卸载到线程池，小请求直接内存截断以减少延迟）
                 if body_bytes:
-                    current_info["request_body"] = await asyncio.to_thread(
-                        truncate_for_logging, parsed_body if parsed_body is not None else body_bytes
-                    )
+                    log_target = parsed_body if parsed_body is not None else body_bytes
+                    if body_len >= _THREAD_OFFLOAD_BYTES:
+                        current_info["request_body"] = await asyncio.to_thread(truncate_for_logging, log_target)
+                    else:
+                        current_info["request_body"] = truncate_for_logging(log_target)
             
                 # 设置过期时间
                 current_info["raw_data_expires_at"] = datetime.now(timezone.utc) + timedelta(hours=raw_data_retention_hours)
@@ -562,54 +575,55 @@ class StatsMiddleware:
                 # 如果能解析为 UnifiedRequest，则执行模型记录/限流/审查
                 # 注意：方言端点的 api_index 为 None，跳过限流（方言路由自己处理认证）
                 if parsed_body and should_attempt_unified_request(parsed_body) and api_index is not None:
-                    try:
-                        request_model = await asyncio.to_thread(UnifiedRequest.model_validate, parsed_body)
-                        request_model = request_model.data
-                        if self.debug:
-                            pass
-                        model = request_model.model
-                        current_info["model"] = model
+                    if not enable_moderation:
+                        raw_model = parsed_body.get("model")
+                        if isinstance(raw_model, str) and raw_model:
+                            current_info["model"] = raw_model
+                        elif "prompt" in parsed_body and raw_model is None:
+                            current_info["model"] = "dall-e-3"
+                        elif "input" in parsed_body and raw_model is None:
+                            current_info["model"] = "omni-moderation-latest"
+                    else:
+                        try:
+                            request_model = await asyncio.to_thread(UnifiedRequest.model_validate, dict(parsed_body))
+                            request_model = request_model.data
+                            model = request_model.model
+                            current_info["model"] = model
 
-
-                        moderated_content = None
-                        if request_model.request_type == "chat":
-                            moderated_content = request_model.get_last_text_message()
-                        elif request_model.request_type == "image":
-                            moderated_content = request_model.prompt
-                        elif request_model.request_type == "tts":
-                            moderated_content = request_model.input
-                        elif request_model.request_type == "moderation":
-                            pass
-                        elif request_model.request_type == "embedding":
-                            if isinstance(request_model.input, list) and len(request_model.input) > 0 and isinstance(request_model.input[0], str):
-                                moderated_content = "\n".join(request_model.input)
-                            else:
+                            moderated_content = None
+                            if request_model.request_type == "chat":
+                                moderated_content = request_model.get_last_text_message()
+                            elif request_model.request_type == "image":
+                                moderated_content = request_model.prompt
+                            elif request_model.request_type == "tts":
                                 moderated_content = request_model.input
-                        else:
-                            logger.error("Unknown request type: %s", request_model.request_type)
+                            elif request_model.request_type == "moderation":
+                                pass
+                            elif request_model.request_type == "embedding":
+                                if isinstance(request_model.input, list) and len(request_model.input) > 0 and isinstance(request_model.input[0], str):
+                                    moderated_content = "\n".join(request_model.input)
+                                else:
+                                    moderated_content = request_model.input
+                            else:
+                                logger.error("Unknown request type: %s", request_model.request_type)
 
-                        if enable_moderation and moderated_content:
-                            background_tasks_for_moderation = BackgroundTasks()
-                            moderation_response = await self._moderate_content(moderated_content, api_index, background_tasks_for_moderation, app)
-                            is_flagged = moderation_response.get("results", [{}])[0].get("flagged", False)
+                            if moderated_content:
+                                background_tasks_for_moderation = BackgroundTasks()
+                                moderation_response = await self._moderate_content(moderated_content, api_index, background_tasks_for_moderation, app)
+                                is_flagged = moderation_response.get("results", [{}])[0].get("flagged", False)
 
-                            if is_flagged:
-                                logger.error("Content did not pass the moral check: %s", moderated_content)
-                                process_time = time() - start_time
-                                current_info["process_time"] = process_time
-                                current_info["is_flagged"] = is_flagged
-                                current_info["text"] = moderated_content
-                                # 修改原因：直接 await update_stats 会在 SQLite 单写信号量前堆积请求协程。
-                                # 修改方式：改为同步入队，由 core.stats 的常驻 consumer 批量写入 request_stats。
-                                # 目的：在道德审查拦截路径也避免协程积压，同时保留完整请求统计。
-                                enqueue_stats(current_info, app=app)
-                                response = openai_error_response("Content did not pass the moral check, please modify and try again.", 400)
-                                await response(scope, receive_wrapper, send)
-                                return
-                    except ValidationError as e:
-                        # 不在中间件返回 422，避免对非统一请求路由造成影响
-                        # 也不打印庞大的 Payload，防止日志刷屏
-                        pass
+                                if is_flagged:
+                                    logger.error("Content did not pass the moral check: %s", moderated_content)
+                                    process_time = time() - start_time
+                                    current_info["process_time"] = process_time
+                                    current_info["is_flagged"] = is_flagged
+                                    current_info["text"] = moderated_content
+                                    enqueue_stats(current_info, app=app)
+                                    response = openai_error_response("Content did not pass the moral check, please modify and try again.", 400)
+                                    await response(scope, receive_wrapper, send)
+                                    return
+                        except ValidationError:
+                            pass
 
                 # 包装 send 以捕获流式响应
                 response_started = False

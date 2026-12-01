@@ -141,6 +141,7 @@ class LogsCleanupResponse(BaseModel):
 
 
 LOG_LIST_EXCLUDED_FIELD_NAMES = (
+    "text",
     "request_headers",
     "request_body",
     "upstream_request_headers",

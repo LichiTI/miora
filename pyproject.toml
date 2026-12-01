@@ -1,6 +1,6 @@
 [project]
 name = "Miora"
-version = "1.0.0"
+version = "1.0.1"
 description = "Miora - A multi-dialect LLM API gateway built upon Zoaholic and uni-api"
 readme = "README.md"
 requires-python = ">=3.11"

@@ -741,7 +741,6 @@ async def lifespan(app: FastAPI):
                 "Accept": "*/*",
                 "Accept-Encoding": "identity",
             },
-            "http2": False,
             "verify": True,
             "follow_redirects": False
         }

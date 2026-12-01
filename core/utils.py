@@ -15,6 +15,9 @@ from httpx_socks import AsyncProxyTransport
 from urllib.parse import urlparse, urlunparse
 
 from .log_config import logger
+from core.json_utils import json_loads, json_dumps_text
+
+_LARGE_JSON_STR_RE = re.compile(r'"([^"\\]{4096,})"')
 
 # 修改原因：外部代码仍从 core.utils 导入 API key 池相关名字。
 # 修改方式：在 utils 顶部重新导出 core.key_pool 中的同一批对象。
@@ -358,9 +361,9 @@ def truncate_for_logging(
                     result_lines.append(line)
                 else:
                     try:
-                        parsed = json.loads(data_str)
+                        parsed = json_loads(data_str)
                         truncated = _truncate(parsed, 0)
-                        result_lines.append('data: ' + json.dumps(truncated, ensure_ascii=False))
+                        result_lines.append('data: ' + json_dumps_text(truncated, ensure_ascii=False))
                     except Exception:
                         # 解析失败，保留原始行
                         result_lines.append(line)
@@ -378,10 +381,8 @@ def truncate_for_logging(
             # 若大体积 JSON 字符串（>256KB，如含 Base64 图片的请求/响应）中夹带超长字面量，
             # 先用 C 正则原地截断 >4096 字符的巨型字符串字面量，避免全量 json.loads 展开 10MB+ AST 树
             if len(data) > 256 * 1024 and not data.lstrip().startswith('data: '):
-                import re as _re_trunc
                 _ms = max_str_length
-                data = _re_trunc.sub(
-                    r'"([^"\\]{4096,})"',
+                data = _LARGE_JSON_STR_RE.sub(
                     lambda m: f'"{m.group(1)[:_ms]}... [截断 {len(m.group(1)) - _ms} 字符]"',
                     data,
                 )
@@ -392,15 +393,15 @@ def truncate_for_logging(
                 serialized = _truncate_sse(data)
             else:
                 try:
-                    parsed = json.loads(data)
+                    parsed = json_loads(data)
                     truncated_obj = _truncate(parsed, 0)
-                    serialized = json.dumps(truncated_obj, ensure_ascii=False)
+                    serialized = json_dumps_text(truncated_obj, ensure_ascii=False)
                 except Exception:
                     truncated_obj = _truncate(data, 0)
-                    serialized = json.dumps(truncated_obj, ensure_ascii=False)
+                    serialized = json_dumps_text(truncated_obj, ensure_ascii=False)
         else:
             truncated_obj = _truncate(data, 0)
-            serialized = json.dumps(truncated_obj, ensure_ascii=False)
+            serialized = json_dumps_text(truncated_obj, ensure_ascii=False)
     except Exception:
         serialized = str(data)
 

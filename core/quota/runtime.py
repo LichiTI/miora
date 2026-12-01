@@ -41,8 +41,20 @@ class _SlidingCounter:
     def count(self, now: float, period: float) -> int:
         if math.isinf(period):
             return len(self._q)
+        q = self._q
+        if not q:
+            return 0
         cutoff = now - period
-        return sum(1 for t in self._q if t > cutoff)
+        if q[-1] <= cutoff:
+            return 0
+        if q[0] > cutoff:
+            return len(q)
+        c = 0
+        for t in reversed(q):
+            if t <= cutoff:
+                break
+            c += 1
+        return c
 
     def clear(self):
         self._q.clear()
@@ -51,39 +63,74 @@ class _SlidingCounter:
         if math.isinf(max_period):
             return
         cutoff = now - max_period
-        while self._q and self._q[0] <= cutoff:
-            self._q.popleft()
+        q = self._q
+        while q and q[0] <= cutoff:
+            q.popleft()
 
 
 class _SlidingAccumulator:
     """滑动窗口：存 (timestamp, amount)，total = 窗口内累加值。"""
 
-    __slots__ = ('_q', '_perm')
+    __slots__ = ('_q', '_perm', '_window_sum', '_pops')
 
     def __init__(self):
         self._q: deque = deque(maxlen=200000)
         self._perm: float = 0.0
+        self._window_sum: float = 0.0
+        self._pops: int = 0
 
     def add(self, now: float, amount: float):
-        self._q.append((now, amount))
+        q = self._q
+        if len(q) == 200000:
+            _, dropped = q.popleft()
+            self._window_sum -= dropped
+            self._pops += 1
+        q.append((now, amount))
+        self._window_sum += amount
         self._perm += amount
 
     def total(self, now: float, period: float) -> float:
         if math.isinf(period):
             return self._perm
+        q = self._q
+        if not q:
+            return 0.0
         cutoff = now - period
-        return sum(a for t, a in self._q if t > cutoff)
+        if q[-1][0] <= cutoff:
+            return 0.0
+        if q[0][0] > cutoff:
+            return self._window_sum
+        s = 0.0
+        for t, a in reversed(q):
+            if t <= cutoff:
+                break
+            s += a
+        return s
 
     def clear(self):
         self._q.clear()
         self._perm = 0.0
+        self._window_sum = 0.0
+        self._pops = 0
 
     def cleanup(self, now: float, max_period: float):
         if math.isinf(max_period):
             return
+        q = self._q
         cutoff = now - max_period
-        while self._q and self._q[0][0] <= cutoff:
-            self._q.popleft()
+        popped = 0
+        while q and q[0][0] <= cutoff:
+            _, dropped = q.popleft()
+            self._window_sum -= dropped
+            popped += 1
+        if not q:
+            self._window_sum = 0.0
+            self._pops = 0
+        elif popped:
+            self._pops += popped
+            if self._pops >= 4096:
+                self._pops = 0
+                self._window_sum = sum(a for _, a in q)
 
     def set_permanent(self, total: float):
         """从 DB 恢复永久累计值（重启后调用）。"""
@@ -246,6 +293,24 @@ class QuotaCounter:
         self._by_metric: Dict[Metric, List[Rule]] = defaultdict(list)
         for rule in rules:
             self._by_metric[rule.metric].append(rule)
+
+        # 预计算各 metric 滑动窗口的最大保留周期，供读取时增量淘汰队首过期元素以维持 O(1) 查询
+        self._max_sliding_periods: Dict[str, float] = {}
+        for metric in _ALL_METRICS:
+            periods = [
+                limit.period
+                for rule in self._by_metric.get(metric, [])
+                for limit in rule.limits
+                if limit.window == WindowType.SLIDING
+            ]
+            if not periods:
+                continue
+            if metric == Metric.REQUEST:
+                # _SlidingCounter 的无限期使用 len(_q)，存在 inf 限制时保留全量队列
+                self._max_sliding_periods[metric.value] = max(periods)
+            else:
+                finite = [p for p in periods if not math.isinf(p)]
+                self._max_sliding_periods[metric.value] = max(finite) if finite else math.inf
 
         self._store = ScopedStore()
         # 修改原因：unique_ip 的计数对象不是普通数值，而是窗口内去重 IP 集合。
@@ -524,10 +589,17 @@ class QuotaCounter:
         metric_name = metric.value
         if limit.window == WindowType.FIXED:
             return self._store.get_fixed_window(scope_id, metric_name, limit.period).get(now, limit.period)
+        max_period = self._max_sliding_periods.get(metric_name, math.inf)
         if metric == Metric.REQUEST:
-            return self._store.get_or_create_counter(scope_id, metric_name).count(now, limit.period)
+            counter = self._store.get_or_create_counter(scope_id, metric_name)
+            if not math.isinf(max_period) and counter._q and counter._q[0] <= now - max_period:
+                counter.cleanup(now, max_period)
+            return counter.count(now, limit.period)
         if metric in _ACCUMULATOR_METRICS:
-            return self._store.get_or_create_accumulator(scope_id, metric_name).total(now, limit.period)
+            acc = self._store.get_or_create_accumulator(scope_id, metric_name)
+            if not math.isinf(max_period) and acc._q and acc._q[0][0] <= now - max_period:
+                acc.cleanup(now, max_period)
+            return acc.total(now, limit.period)
         return 0
 
     def _status_for_scope(self, scope_id: str, metric: Metric, limit: Limit, now: float) -> dict:

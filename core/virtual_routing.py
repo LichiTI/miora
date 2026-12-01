@@ -70,12 +70,9 @@ def _get_pool_sharing_model_name(
 
 def _get_provider_model_dict(provider: Dict[str, Any]) -> Dict[str, str]:
     """读取 provider 的模型映射缓存，不存在时回退到实时计算。"""
-    # 修改原因：虚拟路由依赖运行时已经展开好的 _model_dict_cache。
-    # 修改方式：优先使用缓存；缓存缺失时才调用 get_model_dict。
-    # 目的：兼容测试构造和少量未经过 update_config 的临时渠道对象。
     cached = provider.get("_model_dict_cache")
     if isinstance(cached, dict):
-        return {str(k): str(v) for k, v in cached.items()}
+        return cached
     return {str(k): str(v) for k, v in get_model_dict(provider).items()}
 
 
@@ -84,19 +81,16 @@ def _match_provider_model(
     model_name: str,
 ) -> Optional[Tuple[str, str]]:
     """在单个 provider 中查找外部模型名，并返回外部名和上游真实名。"""
-    # 修改原因：model 节点和 channel 节点都需要先把用户配置的模型名解析成渠道上游真实模型。
-    # 修改方式：先精确查 _model_dict_cache，再按 pool_sharing 查带前缀外部名。
-    # 目的：虚拟模型最终注入的映射始终是 {virtual_name: upstream_model}。
     if not model_name:
         return None
 
     model_dict = _get_provider_model_dict(provider)
     if model_name in model_dict:
-        return model_name, model_dict[model_name]
+        return model_name, str(model_dict[model_name])
 
     pool_model = _get_pool_sharing_model_name(provider, model_name, model_dict)
     if pool_model and pool_model in model_dict:
-        return pool_model, model_dict[pool_model]
+        return pool_model, str(model_dict[pool_model])
     return None
 
 
@@ -106,14 +100,15 @@ def _build_virtual_provider(
     upstream_model: str,
     virtual_priority: int,
 ) -> Dict[str, Any]:
-    """构造只用于本次请求的 provider 副本。"""
-    # 修改原因：链条 fallback 需要把每个 chain 节点识别为独立优先级组。
-    # 修改方式：深拷贝原渠道后，除注入虚拟名映射缓存外，再写入 _virtual_priority。
-    # 目的：排序和尝试列表构造阶段可以先试完高优先级组，再降级到后续 chain 节点。
-    new_provider = copy.deepcopy(provider)
+    """构造只用于本次请求的 provider 浅拷贝副本（避免 deepcopy 整个渠道 API key 池与深层配置）。"""
+    new_provider = dict(provider)
+    if isinstance(provider.get("preferences"), dict):
+        new_provider["preferences"] = dict(provider["preferences"])
+    if isinstance(provider.get("groups"), list):
+        new_provider["groups"] = list(provider["groups"])
     upstream_model = str(upstream_model)
     virtual_name = str(virtual_name)
-    model_dict = _get_provider_model_dict(provider)
+    model_dict = dict(_get_provider_model_dict(provider))
     model_dict[virtual_name] = upstream_model
     new_provider["model"] = [{upstream_model: virtual_name}]
     new_provider["_model_dict_cache"] = model_dict

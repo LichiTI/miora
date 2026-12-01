@@ -13,6 +13,7 @@ from starlette.responses import Response
 from starlette.types import Scope, Receive, Send
 
 from core.log_config import logger
+from core.json_utils import json_loads, json_dumps_text
 from core.stream_utils import close_async_iterator
 from core.stream_errors import (
     StreamInspector, UpstreamStreamError, record_stream_failure, stream_error_from_exception,
@@ -138,7 +139,7 @@ class LoggingStreamingResponse(Response):
         payload = {"error": {"message": error["message"], "type": error["type"],
                              "param": None, "code": error.get("code")},
                    "status_code": error["status_code"]}
-        text = json.dumps(payload, ensure_ascii=False)
+        text = json_dumps_text(payload, ensure_ascii=False)
         if self.media_type != "text/event-stream":
             return text
         canonical = f"data: {text}\n\n"
@@ -245,24 +246,32 @@ class LoggingStreamingResponse(Response):
         if not line or line.startswith("[DONE]") or line.startswith("OK"):
             return content_start_recorded
 
-        # 尝试解析 JSON —— 同步调用 json.loads 以避免 await（此方法非 async）
-        # 由于外层已在 asyncio 中，这里直接调用；JSON 解析通常足够快
+        has_usage_hint = ("usage" in line or "token" in line or "Token" in line)
+        need_content_start = (not content_start_recorded and '"choices"' in line)
+        if not has_usage_hint and not need_content_start:
+            return content_start_recorded
+
+        # 尝试解析 JSON —— 使用 json_loads（优先 orjson）降低高频 SSE 行的解析开销
         try:
-            resp = json.loads(line)
+            resp = json_loads(line)
         except Exception:
             return content_start_recorded
 
+        if not isinstance(resp, dict):
+            return content_start_recorded
+
         # 检测正文开始时间
-        if not content_start_recorded:
+        if need_content_start:
             choices = resp.get("choices")
             if choices and isinstance(choices, list) and len(choices) > 0:
                 content = safe_get(choices[0], "delta", "content", default=None)
-                if content and content.strip():
+                if content and isinstance(content, str) and content.strip():
                     self.current_info["content_start_time"] = time() - self.current_info.get("start_time", time())
                     content_start_recorded = True
 
         # 提取 usage
-        self._try_extract_usage(resp)
+        if has_usage_hint:
+            self._try_extract_usage(resp)
 
         return content_start_recorded
 
@@ -343,8 +352,8 @@ class LoggingStreamingResponse(Response):
         # 流结束后如果 completion_tokens 仍为 0，尝试把完整响应体当 JSON 解析。
         if self.current_info.get("completion_tokens", 0) == 0 and response_chunks:
             try:
-                full_body = b"".join(response_chunks).decode("utf-8", errors="replace")
-                full_resp = json.loads(full_body)
+                full_body = b"".join(response_chunks)
+                full_resp = json_loads(full_body)
                 if isinstance(full_resp, dict):
                     self._try_extract_usage(full_resp)
             except Exception:

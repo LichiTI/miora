@@ -536,135 +536,256 @@ async def get_dashboard_overview(
                     "WHERE timestamp >= :start_str AND timestamp <= :end_str GROUP BY endpoint ORDER BY count DESC LIMIT 12"
                 ), {"start_str": start_str, "end_str": end_str})).mappings().all()
             else:
-                raw_window_rows = (await session.execute(
-                    select(
-                        RequestStat.id,
-                        RequestStat.timestamp,
-                        RequestStat.model,
-                        RequestStat.provider,
-                        RequestStat.api_key,
-                        RequestStat.api_key_name,
-                        RequestStat.api_key_group,
-                        RequestStat.success,
-                        RequestStat.status_code,
-                        RequestStat.prompt_tokens,
-                        RequestStat.completion_tokens,
-                        RequestStat.total_tokens,
-                        RequestStat.cached_tokens,
-                        RequestStat.cache_creation_tokens,
-                        RequestStat.prompt_price,
-                        RequestStat.completion_price,
-                        RequestStat.process_time,
-                        RequestStat.first_response_time,
-                    )
-                    .where(RequestStat.timestamp >= start_dt, RequestStat.timestamp <= end_dt)
-                    .order_by(RequestStat.timestamp.desc(), RequestStat.id.desc())
-                )).mappings().all()
+                sql_pushdown_ok = False
+                if db_type in ("postgres", "mysql"):
+                    try:
+                        async with session.begin_nested():
+                            offset_min = int(local_offset.total_seconds() // 60)
+                            offset_sec = int(local_offset.total_seconds())
+                            if db_type == "postgres":
+                                pg_fmt = "YYYY-MM-DD HH24:00" if granularity == "hour" else "YYYY-MM-DD"
+                                bucket_expr = "to_char(to_timestamp(extract(epoch from timestamp) + :offset_sec) AT TIME ZONE 'UTC', :pg_fmt)"
+                                day_expr = "to_char(to_timestamp(extract(epoch from timestamp) + :offset_sec) AT TIME ZONE 'UTC', 'YYYY-MM-DD')"
+                                ok_expr = "SUM(CASE WHEN success IS TRUE THEN 1 ELSE 0 END)"
+                                ts_params: dict[str, Any] = {
+                                    "offset_sec": offset_sec,
+                                    "pg_fmt": pg_fmt,
+                                    "start_dt": start_dt,
+                                    "end_dt": end_dt,
+                                }
+                                hm_params: dict[str, Any] = {
+                                    "offset_sec": offset_sec,
+                                    "heatmap_start_dt": heatmap_start_dt,
+                                }
+                            else:
+                                mysql_fmt = "%Y-%m-%d %H:00" if granularity == "hour" else "%Y-%m-%d"
+                                bucket_expr = "DATE_FORMAT(TIMESTAMPADD(MINUTE, :offset_min, timestamp), :mysql_fmt)"
+                                day_expr = "DATE_FORMAT(TIMESTAMPADD(MINUTE, :offset_min, timestamp), '%Y-%m-%d')"
+                                ok_expr = "SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END)"
+                                ts_params = {
+                                    "offset_min": offset_min,
+                                    "mysql_fmt": mysql_fmt,
+                                    "start_dt": start_dt,
+                                    "end_dt": end_dt,
+                                }
+                                hm_params = {
+                                    "offset_min": offset_min,
+                                    "heatmap_start_dt": heatmap_start_dt,
+                                }
 
-                ts_agg: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-                recent_rows = []
-                for r in raw_window_rows:
-                    ts_dt = parse_d1_datetime(r.get("timestamp")) or start_dt
-                    b_str = ts_dt.astimezone(local_tz).strftime(bucket_fmt)
-                    m_str = str(r.get("model") or "unknown")
-                    p_str = str(r.get("provider") or "unknown")
-                    k_str = str(r.get("api_key") or "")
-                    pt = _safe_float(r.get("process_time"))
-                    frt = _safe_float(r.get("first_response_time"))
-                    ptok = _safe_int(r.get("prompt_tokens"))
-                    ctok = _safe_int(r.get("completion_tokens"))
-                    ttok = _safe_int(r.get("total_tokens")) or (ptok + ctok)
-                    catok = _safe_int(r.get("cached_tokens"))
-                    cctok = _safe_int(r.get("cache_creation_tokens"))
-                    p_price = _safe_float(r.get("prompt_price"))
-                    c_price = _safe_float(r.get("completion_price"))
-                    ok_flag = 1 if _bool_from_db(r.get("success")) else 0
-                    gen_dur = (pt - frt) if (frt > 0 and (pt - frt) >= 0.1) else pt
+                            ts_sql = f"""
+                                SELECT
+                                    {bucket_expr} AS bucket,
+                                    COALESCE(model, 'unknown') AS model,
+                                    COALESCE(provider, 'unknown') AS provider,
+                                    COALESCE(api_key, '') AS api_key,
+                                    MAX(api_key_name) AS api_key_name,
+                                    MAX(api_key_group) AS api_key_group,
+                                    MAX(timestamp) AS last_used,
+                                    COUNT(*) AS req_count,
+                                    {ok_expr} AS ok_count,
+                                    SUM(COALESCE(prompt_tokens, 0)) AS prompt_tokens,
+                                    SUM(COALESCE(completion_tokens, 0)) AS completion_tokens,
+                                    SUM(COALESCE(total_tokens, 0)) AS total_tokens,
+                                    SUM(COALESCE(cached_tokens, 0)) AS cached_tokens,
+                                    SUM(COALESCE(cache_creation_tokens, 0)) AS cache_creation_tokens,
+                                    SUM((COALESCE(prompt_tokens, 0) * COALESCE(prompt_price, 0.0) + COALESCE(completion_tokens, 0) * COALESCE(completion_price, 0.0)) / 1000000.0) AS recorded_cost,
+                                    SUM(CASE WHEN process_time > 0 THEN process_time ELSE 0 END) AS sum_pt,
+                                    SUM(CASE WHEN process_time > 0 THEN 1 ELSE 0 END) AS cnt_pt,
+                                    SUM(CASE WHEN first_response_time > 0 THEN first_response_time ELSE 0 END) AS sum_frt,
+                                    SUM(CASE WHEN first_response_time > 0 THEN 1 ELSE 0 END) AS cnt_frt,
+                                    SUM(CASE WHEN completion_tokens > 0 AND process_time > 0 THEN completion_tokens ELSE 0 END) AS gen_comp_tokens,
+                                    SUM(CASE WHEN completion_tokens > 0 AND process_time > 0 THEN
+                                        CASE WHEN first_response_time IS NOT NULL AND (process_time - first_response_time) >= 0.1
+                                             THEN (process_time - first_response_time)
+                                             ELSE process_time
+                                        END
+                                    ELSE 0 END) AS gen_duration
+                                FROM request_stats
+                                WHERE timestamp >= :start_dt AND timestamp <= :end_dt
+                                GROUP BY 1, 2, 3, 4
+                                ORDER BY 1 ASC
+                            """
+                            ts_rows = (await session.execute(sa_text(ts_sql), ts_params)).mappings().all()
 
-                    g_key = (b_str, m_str, p_str, k_str)
-                    g = ts_agg.get(g_key)
-                    if g is None:
-                        g = {
-                            "bucket": b_str,
-                            "model": m_str,
-                            "provider": p_str,
-                            "api_key": k_str,
-                            "api_key_name": r.get("api_key_name"),
-                            "api_key_group": r.get("api_key_group"),
-                            "last_used": ts_dt.isoformat(),
-                            "req_count": 0,
-                            "ok_count": 0,
-                            "prompt_tokens": 0,
-                            "completion_tokens": 0,
-                            "total_tokens": 0,
-                            "cached_tokens": 0,
-                            "cache_creation_tokens": 0,
-                            "recorded_cost": 0.0,
-                            "sum_pt": 0.0,
-                            "cnt_pt": 0,
-                            "sum_frt": 0.0,
-                            "cnt_frt": 0,
-                            "gen_comp_tokens": 0,
-                            "gen_duration": 0.0,
-                        }
-                        ts_agg[g_key] = g
-                    if not g["api_key_name"] and r.get("api_key_name"):
-                        g["api_key_name"] = r.get("api_key_name")
-                    if not g["api_key_group"] and r.get("api_key_group"):
-                        g["api_key_group"] = r.get("api_key_group")
-                    g["req_count"] += 1
-                    g["ok_count"] += ok_flag
-                    g["prompt_tokens"] += ptok
-                    g["completion_tokens"] += ctok
-                    g["total_tokens"] += ttok
-                    g["cached_tokens"] += catok
-                    g["cache_creation_tokens"] += cctok
-                    g["recorded_cost"] += (ptok * p_price + ctok * c_price) / 1_000_000.0
-                    if pt > 0:
-                        g["sum_pt"] += pt
-                        g["cnt_pt"] += 1
-                    if frt > 0:
-                        g["sum_frt"] += frt
-                        g["cnt_frt"] += 1
-                    if ctok > 0 and pt > 0 and gen_dur > 0:
-                        g["gen_comp_tokens"] += ctok
-                        g["gen_duration"] += gen_dur
+                            recent_rows_all = (await session.execute(
+                                select(
+                                    RequestStat.id,
+                                    RequestStat.timestamp,
+                                    RequestStat.model,
+                                    RequestStat.provider,
+                                    RequestStat.api_key,
+                                    RequestStat.api_key_name,
+                                    RequestStat.api_key_group,
+                                    RequestStat.prompt_tokens,
+                                    RequestStat.completion_tokens,
+                                    RequestStat.total_tokens,
+                                    RequestStat.cached_tokens,
+                                    RequestStat.process_time,
+                                    RequestStat.first_response_time,
+                                    RequestStat.success,
+                                    RequestStat.status_code,
+                                )
+                                .where(RequestStat.timestamp >= start_dt, RequestStat.timestamp <= end_dt)
+                                .order_by(RequestStat.timestamp.desc(), RequestStat.id.desc())
+                                .limit(fetch_recent_limit)
+                            )).mappings().all()
+                            recent_rows = [r for r in recent_rows_all if _matches_row(r)][:recent_limit]
 
-                    if len(recent_rows) < recent_limit and _matches_row(r):
-                        recent_rows.append(r)
+                            if need_db_heatmap:
+                                hm_select_cols = (
+                                    "COALESCE(model, 'unknown') AS model, COALESCE(provider, 'unknown') AS provider, COALESCE(api_key, '') AS api_key,"
+                                    if has_any_filter
+                                    else ""
+                                )
+                                hm_group_cols = "GROUP BY 1, 2, 3, 4" if has_any_filter else "GROUP BY 1"
+                                hm_sql = f"""
+                                    SELECT
+                                        {day_expr} AS day,
+                                        {hm_select_cols}
+                                        COUNT(*) AS req_count,
+                                        SUM(COALESCE(total_tokens, 0)) AS total_tokens
+                                    FROM request_stats
+                                    WHERE timestamp >= :heatmap_start_dt
+                                    {hm_group_cols}
+                                    ORDER BY 1 ASC
+                                """
+                                heatmap_rows = (await session.execute(sa_text(hm_sql), hm_params)).mappings().all()
+                            sql_pushdown_ok = True
+                    except Exception as pushdown_err:
+                        logger.debug(f"Dashboard SQL pushdown fallback ({db_type}): {pushdown_err}")
+                        sql_pushdown_ok = False
 
-                ts_rows = sorted(ts_agg.values(), key=lambda x: x["bucket"])
-                if need_db_heatmap:
-                    raw_hm_rows = (await session.execute(
+                if not sql_pushdown_ok:
+                    raw_window_rows = (await session.execute(
                         select(
+                            RequestStat.id,
                             RequestStat.timestamp,
                             RequestStat.model,
                             RequestStat.provider,
                             RequestStat.api_key,
+                            RequestStat.api_key_name,
+                            RequestStat.api_key_group,
+                            RequestStat.success,
+                            RequestStat.status_code,
+                            RequestStat.prompt_tokens,
+                            RequestStat.completion_tokens,
                             RequestStat.total_tokens,
-                        ).where(RequestStat.timestamp >= heatmap_start_dt)
+                            RequestStat.cached_tokens,
+                            RequestStat.cache_creation_tokens,
+                            RequestStat.prompt_price,
+                            RequestStat.completion_price,
+                            RequestStat.process_time,
+                            RequestStat.first_response_time,
+                        )
+                        .where(RequestStat.timestamp >= start_dt, RequestStat.timestamp <= end_dt)
+                        .order_by(RequestStat.timestamp.desc(), RequestStat.id.desc())
                     )).mappings().all()
-                    hm_agg: dict[tuple[str, ...], dict[str, Any]] = {}
-                    for hr in raw_hm_rows:
-                        ts_dt = parse_d1_datetime(hr.get("timestamp"))
-                        if not ts_dt:
-                            continue
-                        day_str = ts_dt.astimezone(local_tz).strftime("%Y-%m-%d")
-                        m_str = str(hr.get("model") or "unknown")
-                        p_str = str(hr.get("provider") or "unknown")
-                        k_str = str(hr.get("api_key") or "")
-                        hk = (day_str, m_str, p_str, k_str) if has_any_filter else (day_str,)
-                        he = hm_agg.setdefault(hk, {
-                            "day": day_str,
-                            "model": m_str,
-                            "provider": p_str,
-                            "api_key": k_str,
-                            "req_count": 0,
-                            "total_tokens": 0,
-                        })
-                        he["req_count"] += 1
-                        he["total_tokens"] += _safe_int(hr.get("total_tokens"))
-                    heatmap_rows = list(hm_agg.values())
+
+                    ts_agg: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+                    recent_rows = []
+                    for r in raw_window_rows:
+                        ts_dt = parse_d1_datetime(r.get("timestamp")) or start_dt
+                        b_str = ts_dt.astimezone(local_tz).strftime(bucket_fmt)
+                        m_str = str(r.get("model") or "unknown")
+                        p_str = str(r.get("provider") or "unknown")
+                        k_str = str(r.get("api_key") or "")
+                        pt = _safe_float(r.get("process_time"))
+                        frt = _safe_float(r.get("first_response_time"))
+                        ptok = _safe_int(r.get("prompt_tokens"))
+                        ctok = _safe_int(r.get("completion_tokens"))
+                        ttok = _safe_int(r.get("total_tokens")) or (ptok + ctok)
+                        catok = _safe_int(r.get("cached_tokens"))
+                        cctok = _safe_int(r.get("cache_creation_tokens"))
+                        p_price = _safe_float(r.get("prompt_price"))
+                        c_price = _safe_float(r.get("completion_price"))
+                        ok_flag = 1 if _bool_from_db(r.get("success")) else 0
+                        gen_dur = (pt - frt) if (frt > 0 and (pt - frt) >= 0.1) else pt
+
+                        g_key = (b_str, m_str, p_str, k_str)
+                        g = ts_agg.get(g_key)
+                        if g is None:
+                            g = {
+                                "bucket": b_str,
+                                "model": m_str,
+                                "provider": p_str,
+                                "api_key": k_str,
+                                "api_key_name": r.get("api_key_name"),
+                                "api_key_group": r.get("api_key_group"),
+                                "last_used": ts_dt.isoformat(),
+                                "req_count": 0,
+                                "ok_count": 0,
+                                "prompt_tokens": 0,
+                                "completion_tokens": 0,
+                                "total_tokens": 0,
+                                "cached_tokens": 0,
+                                "cache_creation_tokens": 0,
+                                "recorded_cost": 0.0,
+                                "sum_pt": 0.0,
+                                "cnt_pt": 0,
+                                "sum_frt": 0.0,
+                                "cnt_frt": 0,
+                                "gen_comp_tokens": 0,
+                                "gen_duration": 0.0,
+                            }
+                            ts_agg[g_key] = g
+                        if not g["api_key_name"] and r.get("api_key_name"):
+                            g["api_key_name"] = r.get("api_key_name")
+                        if not g["api_key_group"] and r.get("api_key_group"):
+                            g["api_key_group"] = r.get("api_key_group")
+                        g["req_count"] += 1
+                        g["ok_count"] += ok_flag
+                        g["prompt_tokens"] += ptok
+                        g["completion_tokens"] += ctok
+                        g["total_tokens"] += ttok
+                        g["cached_tokens"] += catok
+                        g["cache_creation_tokens"] += cctok
+                        g["recorded_cost"] += (ptok * p_price + ctok * c_price) / 1_000_000.0
+                        if pt > 0:
+                            g["sum_pt"] += pt
+                            g["cnt_pt"] += 1
+                        if frt > 0:
+                            g["sum_frt"] += frt
+                            g["cnt_frt"] += 1
+                        if ctok > 0 and pt > 0 and gen_dur > 0:
+                            g["gen_comp_tokens"] += ctok
+                            g["gen_duration"] += gen_dur
+
+                        if len(recent_rows) < recent_limit and _matches_row(r):
+                            recent_rows.append(r)
+
+                    ts_rows = sorted(ts_agg.values(), key=lambda x: x["bucket"])
+                    if need_db_heatmap:
+                        raw_hm_rows = (await session.execute(
+                            select(
+                                RequestStat.timestamp,
+                                RequestStat.model,
+                                RequestStat.provider,
+                                RequestStat.api_key,
+                                RequestStat.total_tokens,
+                            ).where(RequestStat.timestamp >= heatmap_start_dt)
+                        )).mappings().all()
+                        hm_agg: dict[tuple[str, ...], dict[str, Any]] = {}
+                        for hr in raw_hm_rows:
+                            ts_dt = parse_d1_datetime(hr.get("timestamp"))
+                            if not ts_dt:
+                                continue
+                            day_str = ts_dt.astimezone(local_tz).strftime("%Y-%m-%d")
+                            m_str = str(hr.get("model") or "unknown")
+                            p_str = str(hr.get("provider") or "unknown")
+                            k_str = str(hr.get("api_key") or "")
+                            hk = (day_str, m_str, p_str, k_str) if has_any_filter else (day_str,)
+                            he = hm_agg.setdefault(hk, {
+                                "day": day_str,
+                                "model": m_str,
+                                "provider": p_str,
+                                "api_key": k_str,
+                                "req_count": 0,
+                                "total_tokens": 0,
+                            })
+                            he["req_count"] += 1
+                            he["total_tokens"] += _safe_int(hr.get("total_tokens"))
+                        heatmap_rows = list(hm_agg.values())
 
                 channel_rows = (await session.execute(
                     select(

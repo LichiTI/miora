@@ -50,8 +50,9 @@ register_balance_enricher("my_plugin_balance", my_balance_enricher, priority=50)
 ```
 """
 
-from typing import Any, Callable, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple, Union
 from dataclasses import dataclass, field
+from functools import lru_cache
 import asyncio
 from contextvars import ContextVar
 from contextlib import asynccontextmanager
@@ -130,6 +131,32 @@ def parse_plugin_entry(entry: Any) -> Tuple[str, Optional[Any]]:
     return (plugin_name, options if options else None)
 
 
+@lru_cache(maxsize=512)
+def _parse_enabled_plugins_str_tuple(entries: Tuple[str, ...]) -> Tuple[Tuple[str, Optional[Any]], ...]:
+    items: List[Tuple[str, Optional[Any]]] = []
+    for entry in entries:
+        plugin_name, options = parse_plugin_entry(entry)
+        if plugin_name:
+            items.append((plugin_name, options))
+    return tuple(items)
+
+
+@lru_cache(maxsize=512)
+def _enabled_plugin_names_from_str_tuple(entries: Tuple[str, ...]) -> FrozenSet[str]:
+    return frozenset(name for name, _ in _parse_enabled_plugins_str_tuple(entries))
+
+
+def _resolve_enabled_plugin_names(enabled_plugins: Optional[List[Any]]) -> Optional[Any]:
+    """快速提取已启用插件名称集合，供高频拦截器热路径过滤使用。"""
+    if enabled_plugins is None:
+        return None
+    if not enabled_plugins or not isinstance(enabled_plugins, list):
+        return frozenset()
+    if all(type(x) is str for x in enabled_plugins):
+        return _enabled_plugin_names_from_str_tuple(tuple(enabled_plugins))
+    return set(parse_enabled_plugins(enabled_plugins).keys())
+
+
 def parse_enabled_plugins(enabled_plugins: Optional[List[Any]]) -> Dict[str, Optional[Any]]:
     """
     解析 enabled_plugins 列表，返回 {plugin_name: options} 映射
@@ -146,13 +173,16 @@ def parse_enabled_plugins(enabled_plugins: Optional[List[Any]]) -> Dict[str, Opt
     """
     if not enabled_plugins or not isinstance(enabled_plugins, list):
         return {}
-    
+
+    if all(type(x) is str for x in enabled_plugins):
+        return dict(_parse_enabled_plugins_str_tuple(tuple(enabled_plugins)))
+
     result = {}
     for entry in enabled_plugins:
         plugin_name, options = parse_plugin_entry(entry)
         if plugin_name:
             result[plugin_name] = options
-    
+
     return result
 
 
@@ -339,6 +369,29 @@ class InterceptorRegistry:
         # 修改方式：为 balance_enricher 单独维护注册表，仍复用 InterceptorEntry 的优先级、启用状态和插件名字段。
         # 目的：让 oai_tier 等插件可以只补充 balance result，而不影响请求发送或响应内容。
         self._balance_enrichers: Dict[str, InterceptorEntry] = {}
+        self._stage_plan_cache: Dict[str, Tuple[Tuple[InterceptorEntry, ...], bool, FrozenSet[str]]] = {}
+
+    def _invalidate_stage_cache(self, stage_key: Optional[str] = None) -> None:
+        if stage_key is None:
+            self._stage_plan_cache.clear()
+        else:
+            self._stage_plan_cache.pop(stage_key, None)
+
+    def _get_stage_plan(
+        self,
+        stage_key: str,
+        table: Dict[str, InterceptorEntry],
+    ) -> Tuple[Tuple[InterceptorEntry, ...], bool, FrozenSet[str]]:
+        if not table:
+            return ((), False, frozenset())
+        cached = self._stage_plan_cache.get(stage_key)
+        if cached is None:
+            entries = tuple(sorted(table.values(), key=lambda i: i.priority))
+            has_unscoped = any(not i.plugin_name for i in entries)
+            plugin_names = frozenset(i.plugin_name for i in entries if i.plugin_name)
+            cached = (entries, has_unscoped, plugin_names)
+            self._stage_plan_cache[stage_key] = cached
+        return cached
     
     # ==================== 入站拦截器 ====================
     
@@ -384,6 +437,7 @@ class InterceptorRegistry:
             metadata=metadata,
         )
         self._inbound_interceptors[interceptor_id] = entry
+        self._invalidate_stage_cache("inbound")
         logger.debug(f"Registered inbound interceptor: {interceptor_id} (priority={priority})")
         return entry
     
@@ -391,15 +445,14 @@ class InterceptorRegistry:
         """注销入站拦截器"""
         if interceptor_id in self._inbound_interceptors:
             del self._inbound_interceptors[interceptor_id]
+            self._invalidate_stage_cache("inbound")
             logger.debug(f"Unregistered inbound interceptor: {interceptor_id}")
             return True
         return False
     
     def get_inbound_interceptors(self) -> List[InterceptorEntry]:
         """获取所有入站拦截器（按优先级排序）"""
-        interceptors = [i for i in self._inbound_interceptors.values() if i.enabled]
-        interceptors.sort(key=lambda i: i.priority)
-        return interceptors
+        return [i for i in self._get_stage_plan("inbound", self._inbound_interceptors)[0] if i.enabled]
     
     async def apply_inbound_interceptors(
         self,
@@ -423,13 +476,16 @@ class InterceptorRegistry:
         Returns:
             经过所有拦截器处理后的 request_data
         """
-        interceptors = self.get_inbound_interceptors()
+        if not self._inbound_interceptors:
+            return request_data
+        entries, has_unscoped, stage_plugins = self._get_stage_plan("inbound", self._inbound_interceptors)
+        enabled_plugin_names = _resolve_enabled_plugin_names(enabled_plugins)
+        if not has_unscoped and (not enabled_plugin_names or stage_plugins.isdisjoint(enabled_plugin_names)):
+            return request_data
         
-        enabled_plugin_names = None
-        if enabled_plugins is not None:
-            enabled_plugin_names = set(parse_enabled_plugins(enabled_plugins).keys())
-        
-        for interceptor in interceptors:
+        for interceptor in entries:
+            if not interceptor.enabled:
+                continue
             if interceptor.plugin_name:
                 if not enabled_plugin_names or interceptor.plugin_name not in enabled_plugin_names:
                     continue
@@ -481,6 +537,7 @@ class InterceptorRegistry:
             metadata=metadata,
         )
         self._channel_inbound_interceptors[interceptor_id] = entry
+        self._invalidate_stage_cache("channel_inbound")
         logger.debug(f"Registered channel inbound interceptor: {interceptor_id} (priority={priority})")
         return entry
 
@@ -488,15 +545,14 @@ class InterceptorRegistry:
         """注销渠道入站拦截器"""
         if interceptor_id in self._channel_inbound_interceptors:
             del self._channel_inbound_interceptors[interceptor_id]
+            self._invalidate_stage_cache("channel_inbound")
             logger.debug(f"Unregistered channel inbound interceptor: {interceptor_id}")
             return True
         return False
 
     def get_channel_inbound_interceptors(self) -> List[InterceptorEntry]:
         """获取所有渠道入站拦截器（按优先级排序）"""
-        interceptors = [i for i in self._channel_inbound_interceptors.values() if i.enabled]
-        interceptors.sort(key=lambda i: i.priority)
-        return interceptors
+        return [i for i in self._get_stage_plan("channel_inbound", self._channel_inbound_interceptors)[0] if i.enabled]
 
     async def apply_channel_inbound_interceptors(
         self,
@@ -511,18 +567,18 @@ class InterceptorRegistry:
 
         enabled_plugins 来自 provider.preferences.enabled_plugins。
         """
-        interceptors = self.get_channel_inbound_interceptors()
+        if not self._channel_inbound_interceptors:
+            return request_data
+        entries, has_unscoped, stage_plugins = self._get_stage_plan("channel_inbound", self._channel_inbound_interceptors)
+        enabled_plugin_names = _resolve_enabled_plugin_names(enabled_plugins)
+        if not has_unscoped and (not enabled_plugin_names or stage_plugins.isdisjoint(enabled_plugin_names)):
+            return request_data
+
         token = _current_enabled_plugins.set(enabled_plugins)
-
-        # 修改原因：渠道入站阶段和请求拦截阶段使用相同 enabled_plugins 过滤规则。
-        # 修改方式：解析 enabled_plugins 中的插件名，只有显式启用的 plugin_name 才执行。
-        # 目的：避免渠道级插件未启用时误修改请求对象。
-        enabled_plugin_names = None
-        if enabled_plugins is not None:
-            enabled_plugin_names = set(parse_enabled_plugins(enabled_plugins).keys())
-
         try:
-            for interceptor in interceptors:
+            for interceptor in entries:
+                if not interceptor.enabled:
+                    continue
                 if interceptor.plugin_name:
                     if not enabled_plugin_names or interceptor.plugin_name not in enabled_plugin_names:
                         continue
@@ -585,6 +641,7 @@ class InterceptorRegistry:
             metadata=metadata,
         )
         self._request_interceptors[interceptor_id] = entry
+        self._invalidate_stage_cache("request")
         logger.debug(f"Registered request interceptor: {interceptor_id} (priority={priority})")
         return entry
     
@@ -592,15 +649,14 @@ class InterceptorRegistry:
         """注销请求拦截器"""
         if interceptor_id in self._request_interceptors:
             del self._request_interceptors[interceptor_id]
+            self._invalidate_stage_cache("request")
             logger.debug(f"Unregistered request interceptor: {interceptor_id}")
             return True
         return False
     
     def get_request_interceptors(self) -> List[InterceptorEntry]:
         """获取所有请求拦截器（按优先级排序）"""
-        interceptors = [i for i in self._request_interceptors.values() if i.enabled]
-        interceptors.sort(key=lambda i: i.priority)
-        return interceptors
+        return [i for i in self._get_stage_plan("request", self._request_interceptors)[0] if i.enabled]
     
     async def apply_request_interceptors(
         self,
@@ -635,14 +691,16 @@ class InterceptorRegistry:
         Returns:
             (url, headers, payload) 经过所有拦截器处理后的结果
         """
-        interceptors = self.get_request_interceptors()
+        if not self._request_interceptors:
+            return url, headers, payload
+        entries, has_unscoped, stage_plugins = self._get_stage_plan("request", self._request_interceptors)
+        enabled_plugin_names = _resolve_enabled_plugin_names(enabled_plugins)
+        if not has_unscoped and (not enabled_plugin_names or stage_plugins.isdisjoint(enabled_plugin_names)):
+            return url, headers, payload
         
-        # 解析 enabled_plugins，提取插件名（忽略参数部分用于过滤）
-        enabled_plugin_names = None
-        if enabled_plugins is not None:
-            enabled_plugin_names = set(parse_enabled_plugins(enabled_plugins).keys())
-        
-        for interceptor in interceptors:
+        for interceptor in entries:
+            if not interceptor.enabled:
+                continue
             # 如果拦截器属于某个插件，需要该插件被显式启用
             # enabled_plugins 为 None 或空列表时，跳过所有插件拦截器
             if interceptor.plugin_name:
@@ -705,6 +763,7 @@ class InterceptorRegistry:
             metadata=metadata,
         )
         self._response_interceptors[interceptor_id] = entry
+        self._invalidate_stage_cache("response")
         logger.debug(f"Registered response interceptor: {interceptor_id} (priority={priority})")
         return entry
     
@@ -712,15 +771,14 @@ class InterceptorRegistry:
         """注销响应拦截器"""
         if interceptor_id in self._response_interceptors:
             del self._response_interceptors[interceptor_id]
+            self._invalidate_stage_cache("response")
             logger.debug(f"Unregistered response interceptor: {interceptor_id}")
             return True
         return False
     
     def get_response_interceptors(self) -> List[InterceptorEntry]:
         """获取所有响应拦截器（按优先级排序）"""
-        interceptors = [i for i in self._response_interceptors.values() if i.enabled]
-        interceptors.sort(key=lambda i: i.priority)
-        return interceptors
+        return [i for i in self._get_stage_plan("response", self._response_interceptors)[0] if i.enabled]
     
     async def apply_response_interceptors(
         self,
@@ -749,33 +807,35 @@ class InterceptorRegistry:
         Returns:
             经过所有拦截器处理后的响应数据
         """
-        interceptors = self.get_response_interceptors()
-        
+        if not self._response_interceptors:
+            return response_chunk
+        entries, has_unscoped, stage_plugins = self._get_stage_plan("response", self._response_interceptors)
+        enabled_plugin_names = _resolve_enabled_plugin_names(enabled_plugins)
+        if not has_unscoped and (not enabled_plugin_names or stage_plugins.isdisjoint(enabled_plugin_names)):
+            return response_chunk
+
         # 将 enabled_plugins 写入 ContextVar，供回调通过 get_current_plugin_options() 读取
         token = _current_enabled_plugins.set(enabled_plugins)
-        
-        # 解析 enabled_plugins，提取插件名（忽略参数部分用于过滤）
-        enabled_plugin_names = None
-        if enabled_plugins is not None:
-            enabled_plugin_names = set(parse_enabled_plugins(enabled_plugins).keys())
-        
-        for interceptor in interceptors:
-            # 如果拦截器属于某个插件，需要该插件被显式启用
-            # enabled_plugins 为 None 或空列表时，跳过所有插件拦截器
-            if interceptor.plugin_name:
-                if not enabled_plugin_names or interceptor.plugin_name not in enabled_plugin_names:
+        try:
+            for interceptor in entries:
+                if not interceptor.enabled:
                     continue
-            
-            try:
-                result = await interceptor.callback(response_chunk, engine, model, is_stream)
-                if result is not None:
-                    response_chunk = result
-            except Exception as e:
-                logger.error(f"Response interceptor '{interceptor.id}' error: {e}")
-                # 继续执行其他拦截器
-        
-        # 恢复 ContextVar
-        _current_enabled_plugins.reset(token)
+                # 如果拦截器属于某个插件，需要该插件被显式启用
+                # enabled_plugins 为 None 或空列表时，跳过所有插件拦截器
+                if interceptor.plugin_name:
+                    if not enabled_plugin_names or interceptor.plugin_name not in enabled_plugin_names:
+                        continue
+                
+                try:
+                    result = await interceptor.callback(response_chunk, engine, model, is_stream)
+                    if result is not None:
+                        response_chunk = result
+                except Exception as e:
+                    logger.error(f"Response interceptor '{interceptor.id}' error: {e}")
+                    # 继续执行其他拦截器
+        finally:
+            # 恢复 ContextVar
+            _current_enabled_plugins.reset(token)
         
         return response_chunk
     
@@ -814,6 +874,7 @@ class InterceptorRegistry:
             metadata=metadata,
         )
         self._channel_outbound_interceptors[interceptor_id] = entry
+        self._invalidate_stage_cache("channel_outbound")
         logger.debug(f"Registered channel outbound interceptor: {interceptor_id} (priority={priority})")
         return entry
 
@@ -821,15 +882,14 @@ class InterceptorRegistry:
         """注销渠道出站拦截器"""
         if interceptor_id in self._channel_outbound_interceptors:
             del self._channel_outbound_interceptors[interceptor_id]
+            self._invalidate_stage_cache("channel_outbound")
             logger.debug(f"Unregistered channel outbound interceptor: {interceptor_id}")
             return True
         return False
 
     def get_channel_outbound_interceptors(self) -> List[InterceptorEntry]:
         """获取所有渠道出站拦截器（按优先级排序）"""
-        interceptors = [i for i in self._channel_outbound_interceptors.values() if i.enabled]
-        interceptors.sort(key=lambda i: i.priority)
-        return interceptors
+        return [i for i in self._get_stage_plan("channel_outbound", self._channel_outbound_interceptors)[0] if i.enabled]
 
     async def apply_channel_outbound_interceptors(
         self,
@@ -845,14 +905,18 @@ class InterceptorRegistry:
 
         enabled_plugins 来自 provider.preferences.enabled_plugins。
         """
-        interceptors = self.get_channel_outbound_interceptors()
-        token = _current_enabled_plugins.set(enabled_plugins)
-        enabled_plugin_names = None
-        if enabled_plugins is not None:
-            enabled_plugin_names = set(parse_enabled_plugins(enabled_plugins).keys())
+        if not self._channel_outbound_interceptors:
+            return response_chunk
+        entries, has_unscoped, stage_plugins = self._get_stage_plan("channel_outbound", self._channel_outbound_interceptors)
+        enabled_plugin_names = _resolve_enabled_plugin_names(enabled_plugins)
+        if not has_unscoped and (not enabled_plugin_names or stage_plugins.isdisjoint(enabled_plugin_names)):
+            return response_chunk
 
+        token = _current_enabled_plugins.set(enabled_plugins)
         try:
-            for interceptor in interceptors:
+            for interceptor in entries:
+                if not interceptor.enabled:
+                    continue
                 if interceptor.plugin_name:
                     if not enabled_plugin_names or interceptor.plugin_name not in enabled_plugin_names:
                         continue
@@ -903,6 +967,7 @@ class InterceptorRegistry:
             metadata=metadata,
         )
         self._key_outbound_interceptors[interceptor_id] = entry
+        self._invalidate_stage_cache("key_outbound")
         logger.debug(f"Registered key outbound interceptor: {interceptor_id} (priority={priority})")
         return entry
 
@@ -910,15 +975,14 @@ class InterceptorRegistry:
         """注销 Key 出站拦截器"""
         if interceptor_id in self._key_outbound_interceptors:
             del self._key_outbound_interceptors[interceptor_id]
+            self._invalidate_stage_cache("key_outbound")
             logger.debug(f"Unregistered key outbound interceptor: {interceptor_id}")
             return True
         return False
 
     def get_key_outbound_interceptors(self) -> List[InterceptorEntry]:
         """获取所有 Key 出站拦截器（按优先级排序）"""
-        interceptors = [i for i in self._key_outbound_interceptors.values() if i.enabled]
-        interceptors.sort(key=lambda i: i.priority)
-        return interceptors
+        return [i for i in self._get_stage_plan("key_outbound", self._key_outbound_interceptors)[0] if i.enabled]
 
     async def apply_key_outbound_interceptors(
         self,
@@ -934,14 +998,18 @@ class InterceptorRegistry:
 
         enabled_plugins 来自 api_keys[].preferences.enabled_plugins。
         """
-        interceptors = self.get_key_outbound_interceptors()
-        token = _current_enabled_plugins.set(enabled_plugins)
-        enabled_plugin_names = None
-        if enabled_plugins is not None:
-            enabled_plugin_names = set(parse_enabled_plugins(enabled_plugins).keys())
+        if not self._key_outbound_interceptors:
+            return response_chunk
+        entries, has_unscoped, stage_plugins = self._get_stage_plan("key_outbound", self._key_outbound_interceptors)
+        enabled_plugin_names = _resolve_enabled_plugin_names(enabled_plugins)
+        if not has_unscoped and (not enabled_plugin_names or stage_plugins.isdisjoint(enabled_plugin_names)):
+            return response_chunk
 
+        token = _current_enabled_plugins.set(enabled_plugins)
         try:
-            for interceptor in interceptors:
+            for interceptor in entries:
+                if not interceptor.enabled:
+                    continue
                 if interceptor.plugin_name:
                     if not enabled_plugin_names or interceptor.plugin_name not in enabled_plugin_names:
                         continue
@@ -1000,6 +1068,7 @@ class InterceptorRegistry:
             metadata=metadata,
         )
         self._balance_enrichers[enricher_id] = entry
+        self._invalidate_stage_cache("balance")
         logger.debug(f"Registered balance enricher: {enricher_id} (priority={priority})")
         return entry
     
@@ -1007,15 +1076,14 @@ class InterceptorRegistry:
         """注销余额补充器"""
         if enricher_id in self._balance_enrichers:
             del self._balance_enrichers[enricher_id]
+            self._invalidate_stage_cache("balance")
             logger.debug(f"Unregistered balance enricher: {enricher_id}")
             return True
         return False
     
     def get_balance_enrichers(self) -> List[InterceptorEntry]:
         """获取所有余额补充器（按优先级排序）"""
-        enrichers = [i for i in self._balance_enrichers.values() if i.enabled]
-        enrichers.sort(key=lambda i: i.priority)
-        return enrichers
+        return [i for i in self._get_stage_plan("balance", self._balance_enrichers)[0] if i.enabled]
     
     async def apply_balance_enrichers(
         self,
@@ -1042,20 +1110,23 @@ class InterceptorRegistry:
         Returns:
             经过所有补充器处理后的余额结果字典
         """
-        enrichers = self.get_balance_enrichers()
         if result is None:
             result = {}
+        if not self._balance_enrichers:
+            return result
+        entries, has_unscoped, stage_plugins = self._get_stage_plan("balance", self._balance_enrichers)
+        enabled_plugin_names = _resolve_enabled_plugin_names(enabled_plugins)
+        if not has_unscoped and (not enabled_plugin_names or stage_plugins.isdisjoint(enabled_plugin_names)):
+            return result
         
         # 修改原因：balance_enricher 需要与 response_interceptor 一样按 enabled_plugins 过滤并支持参数读取。
         # 修改方式：调用前写入 ContextVar，并把 enabled_plugins 解析成插件名集合用于筛选 plugin_name。
         # 目的：只有渠道显式启用的插件才能补充余额结果，同时保留 plugin:options 的兼容格式。
         token = _current_enabled_plugins.set(enabled_plugins)
-        enabled_plugin_names = None
-        if enabled_plugins is not None:
-            enabled_plugin_names = set(parse_enabled_plugins(enabled_plugins).keys())
-        
         try:
-            for enricher in enrichers:
+            for enricher in entries:
+                if not enricher.enabled:
+                    continue
                 if enricher.plugin_name:
                     if not enabled_plugin_names or enricher.plugin_name not in enabled_plugin_names:
                         continue
@@ -1126,6 +1197,7 @@ class InterceptorRegistry:
             count += 1
         
         if count > 0:
+            self._invalidate_stage_cache()
             logger.debug(f"Unregistered {count} interceptors for plugin: {plugin_name}")
         
         return count
@@ -1231,6 +1303,7 @@ class InterceptorRegistry:
         self._channel_outbound_interceptors.clear()
         self._key_outbound_interceptors.clear()
         self._balance_enrichers.clear()
+        self._invalidate_stage_cache()
 
 
 # 全局拦截器注册表实例

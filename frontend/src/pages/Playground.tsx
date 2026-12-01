@@ -1,4 +1,4 @@
-﻿import { useState, useRef, useEffect, KeyboardEvent, ChangeEvent, DragEvent } from 'react';
+import { useState, useRef, useEffect, KeyboardEvent, ChangeEvent, DragEvent } from 'react';
 import { useAuthStore } from '../store/authStore';
 import { apiFetch } from '../lib/api';
 import { MarkdownRenderer } from '../components/MarkdownRenderer';
@@ -102,15 +102,15 @@ export default function Playground() {
   }, [token]);
 
   useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
+    scrollToBottom(isGenerating ? 'auto' : 'smooth');
+  }, [messages, isGenerating]);
 
   useEffect(() => {
     fetchModels();
   }, [token, selectedPlaygroundKey]);
 
-  const scrollToBottom = () => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  const scrollToBottom = (behavior: ScrollBehavior = 'smooth') => {
+    messagesEndRef.current?.scrollIntoView({ behavior });
   };
 
   const fetchPreferences = async () => {
